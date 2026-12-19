@@ -1,0 +1,50 @@
+{
+  "name": "desmos-mcp",
+  "version": "0.1.0",
+  "description": "Local MCP gateway and interactive graph workspace for the Desmos Graphing Calculator",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "desmos-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc && vite build web --outDir ../dist/web --emptyOutDir",
+    "typecheck": "tsc -p tsconfig.check.json",
+    "dev": "npm run build --silent 1>&2 && node dist/index.js",
+    "start": "node dist/index.js",
+    "inspect": "npx @modelcontextprotocol/inspector node dist/index.js",
+    "test": "tsx --test tests/*.test.ts",
+    "test:integration": "tsx --test tests/integration.test.ts",
+    "test:e2e": "npm run build && tsx --test tests/e2e/*.test.ts",
+    "lint": "prettier --check src web tests",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.6.0",
+    "lucide-react": "1.94.0",
+    "playwright-core": "1.66.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "ws": "8.23.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@types/ws": "8.18.2",
+    "playwright": "1.66.1",
+    "prettier": "3.10.3",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2",
+    "vite": "8.4.4"
+  },
+  "repository": "https://github.com/LIGHTUNCHARGED/DesmosMCP.git"
+}
