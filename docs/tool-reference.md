@@ -1,17 +1,17 @@
 # Desmos MCP Tool Reference
 
-This document summarizes the MCP tools, resources, prompts, field aliases, and error handling exposed by `src/server.ts` and validated by `src/tools.ts` against the shared schemas in `src/domain.ts`.
+Use this reference for tool arguments, resources, prompts, aliases and errors. For a worked example, start with the [agent guide](agent-guide.md).
 
 ## Conventions
 
-- **Tool names:** stable `snake_case`. Contract aliases are registered alongside canonical names so clients using SRS or Architecture naming work identically. Dispatch always receives the **original tool name** and **validated canonical `camelCase` arguments**.
-- **Optimistic concurrency:** each edit to an existing graph requires `graphId` and `expectedRevision` (non-negative integer). Pass `idempotencyKey` to make retries safe, and `validationMode` (`"strict"` or `"draft"`) to control rollback on newly introduced expression errors.
+- **Tool names:** stable `snake_case`. Compatibility aliases are registered alongside canonical names so clients using session- or operation-oriented naming work identically. Dispatch always receives the **original tool name** and **validated canonical `camelCase` arguments**.
+- **Optimistic concurrency:** each edit to an existing graph requires `graphId` and `expectedRevision` (non-negative integer). Graph-editing tools also accept `idempotencyKey` to make retries safe and `validationMode` (`"strict"` or `"draft"`) to control rollback on newly introduced expression errors. `delete_graph` is strict and accepts only `{ graphId, expectedRevision, confirm: true }` (no `idempotencyKey` or `validationMode`).
 - **Error signaling:** dispatch returns `{ status: "applied" | "ok" | "rolled_back" | "error", code?, message?, graphId?, revision?, ... }`. The MCP server sets `isError: true` whenever `status` is `"error"` or `"rolled_back"`, or when input validation / dispatch throws.
 - **Top-level aliases accepted:**
-  - `graph_id`, `sessionId`, `session_id` -> `graphId`
-  - `expected_revision` -> `expectedRevision`
-  - `idempotency_key` -> `idempotencyKey`
-  - `validation_mode` -> `validationMode`
+  - `graph_id`, `sessionId`, `session_id` -> `graphId` (including `delete_graph`)
+  - `expected_revision` -> `expectedRevision` (including `delete_graph`)
+  - `idempotency_key` -> `idempotencyKey` (not accepted on `delete_graph`)
+  - `validation_mode` -> `validationMode` (not accepted on `delete_graph`)
   - `expression_id`, `id` -> `expressionId` (on `update_expression`, `remove_expression`, `set_slider`, `set_color`)
   - `expression_ids`, `ids` -> `expressionIds` (on `delete_expressions`)
   - `snapshot_id` -> `snapshotId` (on `load_graph`, `restore_snapshot`)
@@ -29,7 +29,7 @@ This document summarizes the MCP tools, resources, prompts, field aliases, and e
   - Up to `10,000` characters per expression LaTeX
   - `evaluate_expression`: 16,384 characters
   - Host-side ticker: **single scalar assignment only** (e.g. `t_{0}\to t_{0}+0.1`), handler max `256` chars, `minStepLatex` floor `16 ms` (smaller non-negative numeric literals clamp to `16` in `applyOperations`), browser max `60,000 ms`; stops after `10,000` steps or `10` minutes
-  - Screenshot dimensions: `1-4096` px, `targetPixelRatio` `0.25-4`, and `16` megapixel cap (`width * height * targetPixelRatio^2 <= 16,000,000`) in `src/service.ts`
+  - Screenshot dimensions: `1-4096` px (defaults `1000 x 800`), `targetPixelRatio` `0.25-4` (default `1`), and `16` megapixel cap (`width * height * targetPixelRatio^2 <= 16,000,000`) in `src/service.ts`
 
 ## Browser Adapter Subset & Limitations (Desmos API v1.12)
 
@@ -56,36 +56,37 @@ The local host implements additional controls with documented calculator methods
 | Tool | Alias | Canonical Arguments | Purpose |
 | :--- | :--- | :--- | :--- |
 | `create_graph` | `create_session` | `{ title?, description?, spec?, expressions?, viewport?, settings?, ticker? }` | Create a persisted 2D graph workspace and return `{ graphId, url, revision }`. |
-| `list_graphs` | — | `{}` | List all graphs (`{ graphs: [{ graphId, title, revision, live }] }`). |
+| `list_graphs` | — | `{}` | List all graphs (`{ graphs: [{ graphId, sessionId, title, revision, updatedAt, live }] }`). |
 | `get_graph` | — | `{ graphId }` | Return current `GraphSpec`, revision, live/cached flag, and diagnostics. |
 | `open_graph` | — | `{ graphId }` | Return local viewer URL (`/session/<graphId>`) and attachment status (headless auto-launch may satisfy live calls when enabled). |
-| `get_graph_state` | — | `{ graphId }` | Return full canonical graph state. |
-| `get_graph_summary` | — | `{ graphId }` | Return compact summary of expressions, viewport, ticker, and errors. |
+| `get_graph_state` | — | `{ graphId }` | Return graph metadata and opaque `nativeState` (use `get_graph` for `GraphSpec`). |
+| `get_graph_summary` | — | `{ graphId }` | Return compact metadata, expression previews (`id`, `type`, `latex` truncated to 160 chars), `settings`, `viewport`, `ticker`, and `diagnostics` (without full `expressionAnalysis`). |
 | `validate_graph` | — | `{ graphId }` | Return `expressionAnalysis` diagnostics mapped to expression IDs. |
 | `list_revisions` | — | `{ graphId }` | Return committed revision history (`{ revisions: [{ revision, at, action, actor }] }`). |
 | `export_graph` | — | `{ graphId }` | Return portable GraphSpec v1.0 document (`{ document }`). |
 | `evaluate_expression` | `evaluate_math` | `{ graphId, latex }` | Evaluate via isolated `HelperExpression` (returns number, list, or `null`). |
 | `get_screenshot` | `capture_screenshot` | `{ graphId, width?, height?, targetPixelRatio?, mathBounds? }` | Return MCP `image/png` block plus metadata (base64 omitted from text/structured metadata). |
 | `save_graph` | `save_snapshot` | `{ graphId, label }` | Save a named local snapshot without altering expressions. |
-| `list_snapshots` | — | `{ graphId }` | List saved snapshots (`{ snapshots: [{ snapshotId, label, at }] }`). |
+| `list_snapshots` | — | `{ graphId }` | List saved snapshots (`{ snapshots: [{ snapshotId, label, at, revision }] }`). |
 | `import_graph` | — | `{ document: ExportDocument }` | Import a validated `.desmos.json` document as a new graph (opaque `nativeState`). |
 
 ---
 
 ## Mutating Tools
 
-All mutating tools accept `{ graphId, expectedRevision, idempotencyKey?, validationMode? }` in addition to the fields below.
+All graph-editing mutating tools below accept `{ graphId, expectedRevision, idempotencyKey?, validationMode? }` in addition to their listed fields. `delete_graph` is strict and accepts **only** `{ graphId, expectedRevision, confirm: true }` (no `idempotencyKey`, `validationMode`, or extra fields).
 
 | Tool | Alias | Additional Canonical Arguments | Purpose |
 | :--- | :--- | :--- | :--- |
+| `delete_graph` | — | `{ confirm: true }` (no `idempotencyKey` or `validationMode`) | **Destructive & irreversible.** Permanently delete a graph, its revision history, saved local snapshots, and live sessions. Other graphs and downloaded exports remain untouched. |
 | `undo_graph` | — | — | Create a new revision restoring the prior committed state. |
 | `redo_graph` | — | — | Create a new revision reapplying an undone change. |
 | `restore_revision` | — | `{ revision }` | Create a new revision matching an earlier revision from `list_revisions`. |
 | `load_graph` | `restore_snapshot` | `{ snapshotId }` | Create a new revision matching a saved snapshot. |
 | `batch_mutate` | `apply_operations` | `{ operations: Operation[] }` (1–200) | Execute an ordered batch of semantic operations with strict-mode rollback. |
-| `upsert_expressions` | — | `{ expressions: GraphExpression[] }` (1–500) | Insert or replace expressions, tables, or text notes by `id` (`folder` is unsupported by the v1.12 adapter). |
+| `upsert_expressions` | — | `{ expressions: GraphExpression[] }` (1–500) | Insert or replace expressions, tables, text notes, or folders by `id` (collapsed/hidden folders are unsupported). |
 | `delete_expressions` | — | `{ expressionIds: string[] }` (1–500) | Remove one or more expressions by ID. |
-| `add_expression` | — | `{ expression: GraphExpression }` | Append a new expression, table, or text note; fails if `id` already exists (`folder` is unsupported by the v1.12 adapter). |
+| `add_expression` | — | `{ expression: GraphExpression }` | Append a new expression, table, text note, or folder; fails if `id` already exists (collapsed/hidden folders are unsupported). |
 | `update_expression` | — | `{ expressionId, patch: ExpressionPatch }` (non-empty) | Merge partial fields into an existing expression by ID. |
 | `remove_expression` | — | `{ expressionId }` | Remove a single expression, table, or text note. |
 | `set_slider` | — | `{ expressionId, value: number }` | Update a recognized scalar slider assignment while preserving bounds/style. |
@@ -93,6 +94,15 @@ All mutating tools accept `{ graphId, expectedRevision, idempotencyKey?, validat
 | `set_viewport` | — | `{ bounds: Bounds }` | Set viewport `{ left, right, bottom, top }` (`left < right`, `bottom < top`). |
 | `configure_ticker` | — | `{ ticker: { handlerLatex, minStepLatex, playing, open } }` | Configure host-side single-scalar-assignment ticker for simulations (`16-60000 ms`). |
 | `update_settings` | — | `{ settings: Settings }` | Merge calculator settings (`angleMode`, `showGrid`, axis labels/steps, etc.). |
+
+### Permanent Graph Deletion (`delete_graph`)
+
+- **Strict input:** `{ graphId, expectedRevision, confirm: true }` (`expectedRevision` integer `>= 0`; literal boolean `true` required for `confirm`; no other fields allowed). Accepts `graph_id`/`sessionId`/`session_id` -> `graphId` and `expected_revision` -> `expectedRevision`. Rejects missing/false/non-`true` `confirm`, `idempotencyKey`, `validationMode`, and unknown keys with `INVALID_INPUT`.
+- **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`, `openWorldHint: false`.
+- **User intent & irreversible impact:** only call after explicit user confirmation. Permanently deletes the graph along with its revision history, saved local snapshots, and active live sessions. Other graphs and already-downloaded exports remain untouched.
+- A repeat call returns `GRAPH_NOT_FOUND`. After a conflict, show the latest revision and obtain fresh confirmation. Never automatically retry a deletion.
+- A successful result includes `{ status: "applied", graphId, deleted: true, revision, cleanupPending: boolean }`. If `cleanupPending` is true, the graph is gone and the daemon will retry snapshot file cleanup at the next startup.
+- **Expected errors:** `GRAPH_NOT_FOUND` (missing or already deleted), `REVISION_CONFLICT` (stale `expectedRevision`), `UNAUTHORIZED` (agent access paused), or `INVALID_INPUT` (bad schema or unconfirmed deletion).
 
 ### Supported `Operation` Variants (inside `batch_mutate` / `apply_operations`)
 
@@ -153,6 +163,8 @@ All mutating tools accept `{ graphId, expectedRevision, idempotencyKey?, validat
 
 ### Configure a simulation ticker
 
+First define a scalar such as `t_{0}=0` in the target graph. Use the actual revision returned by that edit.
+
 ```json
 {
   "graphId": "<id>",
@@ -163,6 +175,16 @@ All mutating tools accept `{ graphId, expectedRevision, idempotencyKey?, validat
     "playing": false,
     "open": true
   }
+}
+```
+
+### Delete a graph permanently (after explicit user confirmation)
+
+```json
+{
+  "graphId": "<id>",
+  "expectedRevision": 4,
+  "confirm": true
 }
 ```
 
@@ -194,6 +216,8 @@ Response:
 | `desmos://sessions` | `application/json` | Alias of `desmos://graphs`. |
 | `desmos://session/{id}/summary` | `application/json` | Compact session read. |
 | `desmos://session/{id}/state` | `application/json` | Native session state. |
+| `desmos://documentation/agent-guide` | `text/markdown` | Practical workflows, verified examples, repair and deletion safeguards. |
+| `desmos://documentation/tool-reference` | `text/markdown` | This reference. |
 | `desmos://documentation/syntax` | `text/markdown` | GraphSpec v1.0, Desmos LaTeX patterns, enums, and pitfalls. |
 | `desmos://documentation/tools` | `text/markdown` | Tool lifecycle, optimistic concurrency, aliases, and error codes. |
 | `desmos://examples/simulations` | `application/json` | Valid `create_graph` blueprints using the v1.12 subset (quadratic, projectile, gradient descent, normal, Fourier). |

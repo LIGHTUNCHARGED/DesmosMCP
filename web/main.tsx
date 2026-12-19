@@ -30,11 +30,13 @@ import {
   Shield,
   ShieldOff,
   Timer,
+  Trash2,
   Undo2,
   Upload,
   User,
   X,
 } from 'lucide-react';
+import { Fault } from '../src/protocol.js';
 import { call, mount } from './client.js';
 import type { Summary, View } from './client.js';
 
@@ -97,6 +99,93 @@ function getErrorMessage(err: unknown): string {
   if (err instanceof Error && err.message.trim()) return err.message;
   if (typeof err === 'string' && err.trim()) return err;
   return 'Request failed.';
+}
+
+function shortGraphId(graphId: string) {
+  return graphId.slice(0, 12);
+}
+
+function useToasts() {
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const seq = useRef(0);
+  const dismissToast = useCallback(
+    (id: number) => setToasts((prev) => prev.filter((t) => t.id !== id)),
+    [],
+  );
+  const pushToast = useCallback(
+    (kind: ToastItem['kind'], message: string, durationMs?: number) => {
+      const id = ++seq.current;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
+      window.setTimeout(() => dismissToast(id), durationMs ?? (kind === 'error' ? 5600 : 3400));
+    },
+    [dismissToast],
+  );
+  return { toasts, dismissToast, pushToast };
+}
+
+function useGraphDeletion(
+  setGraphs: React.Dispatch<React.SetStateAction<Summary[]>>,
+  reload: () => Promise<void>,
+  pushToast: ReturnType<typeof useToasts>['pushToast'],
+  fallback: React.RefObject<HTMLButtonElement | null>,
+  activeGraphId?: string,
+) {
+  const [deleteTarget, setDeleteTarget] = useState<Summary | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  function handleRequestDelete(graph: Summary) {
+    setDeleteError(null);
+    setDeleteTarget(graph);
+  }
+  function handleCloseDelete() {
+    if (!deletingId) setDeleteTarget(null);
+  }
+  async function handleConfirmDelete() {
+    if (!deleteTarget || deletingId) return;
+    const { graphId, revision, title } = deleteTarget;
+    setDeletingId(graphId);
+    setDeleteError(null);
+    try {
+      const result = await call('delete_graph', { graphId, expectedRevision: revision, confirm: true });
+      if (result.status !== 'applied' || result.deleted !== true || result.graphId !== graphId)
+        throw new Error('The workspace did not confirm deletion.');
+      const pending = result.cleanupPending === true;
+      if (graphId === activeGraphId) {
+        window.location.replace(pending ? '/#cleanup-pending' : '/#deleted');
+        return;
+      }
+      setGraphs((list) => list.filter((g) => g.graphId !== graphId));
+      setDeleteTarget(null);
+      pushToast(
+        pending ? 'info' : 'ok',
+        'Deleted “' + title + '”.' + (pending ? ' Snapshot cleanup will retry at startup.' : ''),
+      );
+      requestAnimationFrame(() => fallback.current?.focus());
+    } catch (err) {
+      const code = err instanceof Fault ? err.code : '';
+      if (code === 'REVISION_CONFLICT' || code === 'GRAPH_NOT_FOUND') {
+        setDeleteTarget(null);
+        pushToast(
+          'error',
+          code === 'REVISION_CONFLICT'
+            ? 'The graph changed. Review its latest revision before deleting it.'
+            : 'This graph has already been removed.',
+        );
+        await reload();
+        requestAnimationFrame(() => fallback.current?.focus());
+      } else setDeleteError(getErrorMessage(err));
+    } finally {
+      setDeletingId(null);
+    }
+  }
+  return {
+    deleteTarget,
+    deletingId,
+    deleteError,
+    handleRequestDelete,
+    handleCloseDelete,
+    handleConfirmDelete,
+  };
 }
 
 function extractResultError(res: Record<string, unknown>): string | null {
@@ -1039,8 +1128,125 @@ function ToastRegion({ toasts, onDismiss }: { toasts: ToastItem[]; onDismiss: (i
 }
 
 /* ==========================================================================
-   HOME SCREEN (Root / — uses list/create/import only, never calls mount)
+   Delete Graph Confirmation Dialog
    ========================================================================== */
+
+interface DeleteGraphDialogProps {
+  graph: Summary;
+  isCurrent?: boolean;
+  deleting: boolean;
+  error: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+function DeleteGraphDialog({
+  graph,
+  isCurrent = false,
+  deleting,
+  error,
+  onCancel,
+  onConfirm,
+}: DeleteGraphDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const label = graph.title || 'Untitled graph';
+  const shortId = shortGraphId(graph.graphId);
+  useEffect(() => {
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    dialog.querySelector<HTMLButtonElement>('[data-cancel]')?.focus();
+    return () => dialog.close();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-card modal-card-danger"
+      role="alertdialog"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!deleting) onCancel();
+      }}
+      aria-modal="true"
+      aria-labelledby="delete-graph-title"
+      aria-describedby="delete-graph-desc"
+    >
+      <div className="modal-header">
+        <div className="modal-heading-group">
+          <span className="modal-icon-danger" aria-hidden="true">
+            <Trash2 size={15} />
+          </span>
+          <h2 id="delete-graph-title" className="modal-title">
+            Delete graph?
+          </h2>
+        </div>
+        <button
+          type="button"
+          className="icon-btn icon-btn-sm"
+          onClick={onCancel}
+          disabled={deleting}
+          aria-label="Close delete confirmation"
+        >
+          <X size={14} />
+        </button>
+      </div>
+
+      <div className="delete-target-card">
+        <div className="delete-target-name" title={label}>
+          {label}
+        </div>
+        <div className="delete-target-meta">
+          <span className="mono delete-target-id" title={graph.graphId}>
+            {shortId}
+          </span>
+          <span className="rev-badge">r{graph.revision}</span>
+          <span className={`status-pill ${graph.live ? 'is-live' : 'is-slate'}`}>
+            {graph.live ? 'Live' : 'Cached'}
+          </span>
+        </div>
+      </div>
+
+      <div id="delete-graph-desc" className="delete-dialog-body">
+        <p className="modal-copy">
+          This permanently deletes the graph, its revision history and all named snapshots. You cannot
+          undo this.
+        </p>
+        <p className="modal-copy-muted">Your downloaded exports will stay on this device.</p>
+        {graph.live && (
+          <div className="modal-callout is-warn" role="note">
+            <AlertCircle size={14} aria-hidden="true" />
+            <span>
+              {isCurrent
+                ? 'This calculator will close and you’ll return to Saved graphs.'
+                : 'The connected calculator will close.'}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div className="inline-alert" role="alert">
+          <div className="inline-alert-content">
+            <AlertCircle size={14} aria-hidden="true" />
+            <span className="inline-alert-text" title={error}>
+              {error}
+            </span>
+          </div>
+        </div>
+      )}
+
+      <div className="modal-actions">
+        <button data-cancel type="button" className="btn" onClick={onCancel} disabled={deleting}>
+          Cancel
+        </button>
+        <button type="button" className="btn btn-danger" onClick={onConfirm} disabled={deleting}>
+          {deleting ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
+          <span>{deleting ? 'Deleting…' : 'Delete graph'}</span>
+        </button>
+      </div>
+    </dialog>
+  );
+}
 
 function HomeScreen() {
   const [graphs, setGraphs] = useState<Summary[]>([]);
@@ -1052,6 +1258,8 @@ function HomeScreen() {
   const [importing, setImporting] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const refreshBtnRef = useRef<HTMLButtonElement | null>(null);
+  const { toasts, dismissToast, pushToast } = useToasts();
 
   const loadGraphs = useCallback(async () => {
     setLoadingList(true);
@@ -1068,15 +1276,33 @@ function HomeScreen() {
     }
   }, []);
 
+  const {
+    deleteTarget,
+    deletingId,
+    deleteError,
+    handleRequestDelete,
+    handleCloseDelete,
+    handleConfirmDelete,
+  } = useGraphDeletion(setGraphs, loadGraphs, pushToast, refreshBtnRef);
   useEffect(() => {
     document.title = 'Desmos MCP';
+    const hash = window.location.hash;
+    if (hash === '#deleted' || hash === '#cleanup-pending') {
+      history.replaceState(null, '', '/');
+      if (hash === '#cleanup-pending')
+        pushToast('info', 'Graph deleted. Snapshot cleanup will retry at startup.', 6000);
+      else pushToast('ok', 'Graph deleted.');
+    }
     void loadGraphs();
-  }, [loadGraphs]);
+    const refresh = () => void loadGraphs();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [loadGraphs, pushToast]);
 
   const handleCreateBlank = useCallback(
     async (e?: React.FormEvent) => {
       e?.preventDefault();
-      if (creatingKey) return;
+      if (creatingKey || deletingId) return;
       setCreatingKey('blank');
       setError(null);
       try {
@@ -1090,12 +1316,12 @@ function HomeScreen() {
         setCreatingKey(null);
       }
     },
-    [creatingKey, titleInput],
+    [creatingKey, deletingId, titleInput],
   );
 
   const handleCreatePreset = useCallback(
     async (preset: GraphPreset) => {
-      if (creatingKey) return;
+      if (creatingKey || deletingId) return;
       setCreatingKey(preset.id);
       setError(null);
       try {
@@ -1108,12 +1334,12 @@ function HomeScreen() {
         setCreatingKey(null);
       }
     },
-    [creatingKey],
+    [creatingKey, deletingId],
   );
 
   const handleOpenGraph = useCallback(
     async (graphId: string) => {
-      if (openingId) return;
+      if (openingId || deletingId) return;
       setOpeningId(graphId);
       setError(null);
       try {
@@ -1126,7 +1352,7 @@ function HomeScreen() {
         setOpeningId(null);
       }
     },
-    [openingId],
+    [openingId, deletingId],
   );
 
   const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1154,6 +1380,8 @@ function HomeScreen() {
     }
   }, []);
 
+  const hasFilter = searchQuery.trim().length > 0;
+
   const filteredGraphs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return graphs;
@@ -1162,7 +1390,7 @@ function HomeScreen() {
     );
   }, [graphs, searchQuery]);
 
-  const busy = creatingKey !== null || importing;
+  const busy = creatingKey !== null || importing || deletingId !== null;
 
   return (
     <div className="home-shell">
@@ -1310,11 +1538,24 @@ function HomeScreen() {
           <div className="section-header">
             <h2 id="sessions-heading" className="section-heading">
               Saved graphs
-              {!loadingList && <span className="section-count">{graphs.length}</span>}
+              {!loadingList && (
+                <span
+                  className="section-count"
+                  aria-label={
+                    hasFilter
+                      ? `${filteredGraphs.length} of ${graphs.length} graphs shown`
+                      : `${graphs.length} saved graphs`
+                  }
+                >
+                  {hasFilter ? `${filteredGraphs.length} / ${graphs.length}` : graphs.length}
+                </span>
+              )}
             </h2>
 
-            <div className="section-tools">
-              {graphs.length > 4 && (
+            <div
+              className={`section-tools ${graphs.length > 4 || searchQuery.length > 0 ? 'has-search' : ''}`}
+            >
+              {(graphs.length > 4 || searchQuery.length > 0) && (
                 <div className="search-wrap">
                   <Search size={13} className="search-icon" aria-hidden="true" />
                   <input
@@ -1328,10 +1569,11 @@ function HomeScreen() {
                 </div>
               )}
               <button
+                ref={refreshBtnRef}
                 type="button"
                 className="icon-btn"
                 onClick={() => void loadGraphs()}
-                disabled={loadingList}
+                disabled={loadingList || deletingId !== null}
                 title="Refresh graphs"
                 aria-label="Refresh saved graphs"
               >
@@ -1354,41 +1596,61 @@ function HomeScreen() {
             ) : filteredGraphs.length === 0 ? (
               <div className="empty-box">
                 <span>No graphs match “{searchQuery.trim()}”.</span>
+                <button type="button" className="btn btn-sm" onClick={() => setSearchQuery('')}>
+                  Clear filter
+                </button>
               </div>
             ) : (
               filteredGraphs.map((g) => {
                 const isOpening = openingId === g.graphId;
+                const isDeleting = deletingId === g.graphId;
+                const label = g.title || 'Untitled graph';
+                const shortId = shortGraphId(g.graphId);
                 return (
-                  <div key={g.graphId} className="sessions-row">
+                  <div key={g.graphId} className={`sessions-row ${isDeleting ? 'is-deleting' : ''}`}>
                     <div className="sessions-row-main">
                       <span
                         className={`status-dot ${g.live ? 'is-live' : ''}`}
                         title={g.live ? 'Live session' : 'Saved snapshot'}
                       />
-                      <span className="sessions-row-title">{g.title || 'Untitled graph'}</span>
+                      <span className="sessions-row-title" title={label}>
+                        {label}
+                      </span>
                     </div>
 
                     <span className="sessions-row-id" title={g.graphId}>
-                      {g.graphId.slice(0, 12)}
+                      {shortId}
                     </span>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div className="sessions-row-meta">
                       <span className="rev-badge">r{g.revision}</span>
                       <span className={`status-pill ${g.live ? 'is-live' : 'is-slate'}`}>
                         {g.live ? 'Live' : 'Cached'}
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void handleOpenGraph(g.graphId)}
-                      disabled={isOpening || openingId !== null}
-                    >
-                      {isOpening ? <Loader2 size={12} className="spin" /> : null}
-                      <span>Open</span>
-                      {!isOpening && <ArrowUpRight size={12} />}
-                    </button>
+                    <div className="sessions-row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void handleOpenGraph(g.graphId)}
+                        disabled={isOpening || openingId !== null || deletingId !== null}
+                      >
+                        {isOpening ? <Loader2 size={12} className="spin" /> : null}
+                        <span>Open</span>
+                        {!isOpening && <ArrowUpRight size={12} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-delete-graph"
+                        onClick={() => handleRequestDelete(g)}
+                        disabled={openingId !== null || deletingId !== null}
+                        title={`Delete ${label} (${shortId})`}
+                        aria-label={`Delete ${label} (${shortId})`}
+                      >
+                        {isDeleting ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
+                      </button>
+                    </div>
                   </div>
                 );
               })
@@ -1396,6 +1658,18 @@ function HomeScreen() {
           </div>
         </section>
       </main>
+
+      {deleteTarget && (
+        <DeleteGraphDialog
+          graph={deleteTarget}
+          deleting={deletingId === deleteTarget.graphId}
+          error={deleteError}
+          onCancel={handleCloseDelete}
+          onConfirm={() => void handleConfirmDelete()}
+        />
+      )}
+
+      <ToastRegion toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
@@ -1409,7 +1683,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
-  const toastSeqRef = useRef(0);
+  const sidebarRefreshBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [view, setView] = useState<View | null>(null);
   const [mountError, setMountError] = useState<string | null>(null);
@@ -1434,7 +1708,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<BannerState | null>(null);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const { toasts, dismissToast, pushToast } = useToasts();
 
   // Ticker draft form state (preserves typing when external view updates arrive)
   const [tickerHandler, setTickerHandler] = useState('');
@@ -1446,21 +1720,28 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
   const activeGraphId = view?.graphId || urlGraphId;
   const activeTitle = view?.title || 'Graph session';
 
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const loadGraphs = useCallback(async () => {
+    setLoadingGraphs(true);
+    try {
+      const res = await call('list_graphs', {});
+      const errMsg = extractResultError(res);
+      if (errMsg) throw new Error(errMsg);
+      setGraphs(isSummaryList(res.graphs) ? res.graphs : []);
+    } catch (err) {
+      pushToast('error', getErrorMessage(err));
+    } finally {
+      setLoadingGraphs(false);
+    }
+  }, [pushToast]);
 
-  const pushToast = useCallback((kind: ToastItem['kind'], message: string) => {
-    toastSeqRef.current += 1;
-    const id = toastSeqRef.current;
-    setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
-    window.setTimeout(
-      () => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      },
-      kind === 'error' ? 5600 : 3200,
-    );
-  }, []);
+  const {
+    deleteTarget,
+    deletingId,
+    deleteError,
+    handleRequestDelete,
+    handleCloseDelete,
+    handleConfirmDelete,
+  } = useGraphDeletion(setGraphs, loadGraphs, pushToast, sidebarRefreshBtnRef, activeGraphId);
 
   // Mount embedded calculator once per session container (StrictMode-safe)
   useEffect(() => {
@@ -1524,6 +1805,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      if (deleteTarget) return;
       if (newGraphModalOpen) {
         setNewGraphModalOpen(false);
         return;
@@ -1542,21 +1824,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [sessionMenuOpen, exportMenuOpen, newGraphModalOpen, confirmRestoreKey]);
-
-  const loadGraphs = useCallback(async () => {
-    setLoadingGraphs(true);
-    try {
-      const res = await call('list_graphs', {});
-      const errMsg = extractResultError(res);
-      if (errMsg) throw new Error(errMsg);
-      setGraphs(isSummaryList(res.graphs) ? res.graphs : []);
-    } catch (err) {
-      pushToast('error', getErrorMessage(err));
-    } finally {
-      setLoadingGraphs(false);
-    }
-  }, [pushToast]);
+  }, [sessionMenuOpen, exportMenuOpen, newGraphModalOpen, confirmRestoreKey, deleteTarget]);
 
   const loadHistory = useCallback(async () => {
     if (!activeGraphId) return;
@@ -1593,12 +1861,12 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
     }
   }, [inspectorTab, view?.revision, loadHistory]);
 
-  // Refresh graphs when opening selector or left sidebar
+  // Refresh graphs when opening selector or left sidebar (and when revisions commit while sidebar is open)
   useEffect(() => {
     if (sessionMenuOpen || leftOpen) {
       void loadGraphs();
     }
-  }, [sessionMenuOpen, leftOpen, loadGraphs]);
+  }, [sessionMenuOpen, leftOpen, view?.revision, loadGraphs]);
 
   // Clear pending inline restore confirmation when leaving history
   useEffect(() => {
@@ -2308,13 +2576,21 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
         {leftOpen && (
           <aside className="sidebar sidebar-left" aria-label="Graph sessions">
             <div className="sidebar-header">
-              <span className="sidebar-title">Sessions</span>
+              <span className="sidebar-title-group">
+                <span className="sidebar-title">Sessions</span>
+                {(!loadingGraphs || graphs.length > 0) && (
+                  <span className="section-count" aria-label={`${graphs.length} saved graphs`}>
+                    {graphs.length}
+                  </span>
+                )}
+              </span>
               <div className="sidebar-header-actions">
                 <button
+                  ref={sidebarRefreshBtnRef}
                   type="button"
                   className="icon-btn icon-btn-sm"
                   onClick={() => void loadGraphs()}
-                  disabled={loadingGraphs}
+                  disabled={loadingGraphs || busyAction === 'delete'}
                   title="Refresh sessions"
                   aria-label="Refresh sessions"
                 >
@@ -2360,25 +2636,52 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
                 <div className="panel-empty">No saved graphs.</div>
               ) : (
                 <div className="nav-session-list">
-                  {graphs.map((g) => (
-                    <button
-                      key={g.graphId}
-                      type="button"
-                      className={`nav-session-item ${g.graphId === activeGraphId ? 'is-active' : ''}`}
-                      onClick={() => handleOpenGraph(g.graphId)}
-                    >
-                      <span className="nav-session-main">
-                        <span
-                          className={`status-dot ${g.live ? 'is-live' : ''}`}
-                          title={g.live ? 'Live' : 'Cached'}
-                        />
-                        <span className="nav-session-title">{g.title || 'Untitled graph'}</span>
-                      </span>
-                      <span className={`rev-badge ${g.graphId === activeGraphId ? 'is-teal' : ''}`}>
-                        r{g.revision}
-                      </span>
-                    </button>
-                  ))}
+                  {graphs.map((g) => {
+                    const isCurrent = g.graphId === activeGraphId;
+                    const isDeleting = deletingId === g.graphId;
+                    const label = g.title || 'Untitled graph';
+                    const shortId = shortGraphId(g.graphId);
+                    return (
+                      <div
+                        key={g.graphId}
+                        className={`nav-session-row ${isCurrent ? 'is-active' : ''} ${isDeleting ? 'is-deleting' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="nav-session-item"
+                          onClick={() => handleOpenGraph(g.graphId)}
+                          disabled={busyAction !== null}
+                          aria-current={isCurrent ? 'page' : undefined}
+                          title={
+                            isCurrent
+                              ? `${label} (${shortId}) — current graph`
+                              : `Open ${label} (${shortId})`
+                          }
+                        >
+                          <span className="nav-session-main">
+                            <span
+                              className={`status-dot ${g.live ? 'is-live' : ''}`}
+                              title={g.live ? 'Live' : 'Cached'}
+                            />
+                            <span className="nav-session-title">{label}</span>
+                          </span>
+                          <span className={`rev-badge ${isCurrent ? 'is-teal' : ''}`}>
+                            r{g.revision}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-delete-graph btn-delete-graph-sidebar"
+                          onClick={() => handleRequestDelete(g)}
+                          disabled={busyAction !== null}
+                          title={`Delete ${label} (${shortId})`}
+                          aria-label={`Delete ${label} (${shortId})`}
+                        >
+                          {isDeleting ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -2928,6 +3231,17 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
             </form>
           </div>
         </div>
+      )}
+
+      {deleteTarget && (
+        <DeleteGraphDialog
+          graph={deleteTarget}
+          isCurrent={deleteTarget.graphId === activeGraphId}
+          deleting={deletingId !== null}
+          error={deleteError}
+          onCancel={handleCloseDelete}
+          onConfirm={() => void handleConfirmDelete()}
+        />
       )}
 
       <ToastRegion toasts={toasts} onDismiss={dismissToast} />

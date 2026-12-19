@@ -97,5 +97,14 @@ test(
     await once(stale, 'message');
     stale.send(JSON.stringify({ ...envelope, epoch: randomUUID(), type: 'event.heartbeat' }));
     assert.equal((await once(stale, 'close'))[0], 4002);
+
+    const unusedToken = await pair();
+    const deletion = { name: 'delete_graph', args: { graphId, expectedRevision: 0 } };
+    assert.equal((await post('/api', deletion)).status, 400);
+    const confirmed = { ...deletion, args: { ...deletion.args, confirm: true } };
+    assert.equal((await post('/api', confirmed, 'http://invalid.local')).status, 403);
+    assert.equal((await (await post('/api', confirmed)).json()).deleted, true);
+    await assert.rejects(once(open(unusedToken), 'open'), /403/);
+    assert.equal((await (await post('/pair', { graphId })).json()).code, 'GRAPH_NOT_FOUND');
   },
 );

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -30,7 +31,10 @@ class Mock implements Adapter {
   notify(n: Notice) {
     this.ack = n.eventSequence;
   }
-  disconnect() {}
+  disconnected?: string;
+  disconnect(reason: string) {
+    this.disconnected = reason;
+  }
   async request(c: Command): Promise<Reply> {
     if (c.method === 'read' && this.ack === this.seq)
       return { kind: 'unchanged', eventSequence: this.seq };
@@ -81,6 +85,98 @@ describe('Workspace graph service', () => {
     assert.equal(b.code, 'REVISION_CONFLICT');
     assert.equal(c.replayed, true);
     assert.equal((await write(1, 'a=3', 'key')).code, 'IDEMPOTENCY_CONFLICT');
+    assert.equal(adapter.mutations, 1);
+  });
+  it('protects live edits and paused agents, and allows the user to remove the confirmed revision', async () => {
+    const deletion = { expectedRevision: 0, confirm: true };
+    assert.equal((await run('delete_graph', { expectedRevision: 0 })).code, 'INVALID_INPUT');
+    adapter.frame.spec.expressions.push({ id: 'user', type: 'expression', latex: 'y=x' });
+    adapter.seq++;
+    assert.equal((await run('delete_graph', deletion)).code, 'REVISION_CONFLICT');
+    assert.equal(store.get(id).revision, 1);
+    await service.run('pause_access', { graphId: id, paused: true }, 'user');
+    assert.equal((await run('delete_graph', { ...deletion, expectedRevision: 1 })).code, 'UNAUTHORIZED');
+    assert.equal(adapter.disconnected, undefined);
+    const result = await service.run(
+      'delete_graph',
+      { graphId: id, expectedRevision: 1, confirm: true },
+      'user',
+    );
+    assert.equal(result.deleted, true);
+    assert.equal(adapter.disconnected, 'GRAPH_DELETED');
+    await service.changed(adapter, adapter.seq + 1);
+    await assert.rejects(service.attach(new Mock(id)), { code: 'GRAPH_NOT_FOUND' });
+    assert.equal((await run('delete_graph', deletion)).code, 'GRAPH_NOT_FOUND');
+  });
+  it('deletes only the selected cached graph and its records, never opening a headless page', async () => {
+    await write(0, 'a=1', 'before');
+    const snapshot = await run('save_snapshot', { label: 'duplicate' });
+    const other = String((await service.run('create_graph', {})).graphId);
+    const otherSave = await service.run('save_snapshot', { graphId: other, label: 'duplicate' });
+    const path = (snapshotId: unknown) => join(dir, 'graphs', snapshotId + '.desmos.json');
+    assert(existsSync(path(snapshot.snapshotId)));
+    service.detach(adapter);
+    let launches = 0;
+    service.startHeadless = async () => {
+      launches++;
+    };
+    // The revision guard covers all dependent rows, even if it fails at commit.
+    assert.throws(() => store.deleteGraph(id, 0), { code: 'REVISION_CONFLICT' });
+    assert.equal(store.history(id).length, 2);
+    assert.equal(store.snapshots(id).length, 1);
+    const result = await run('delete_graph', { expectedRevision: 1, confirm: true });
+    assert.equal(launches, 0);
+    assert.equal(result.cleanupPending, false);
+    assert(!existsSync(path(snapshot.snapshotId)));
+    assert(existsSync(path(otherSave.snapshotId)));
+    assert.throws(() => store.load(String(snapshot.snapshotId)), { code: 'INVALID_INPUT' });
+    store.close();
+    store = new Store(dir);
+    assert.deepEqual(
+      store.list().map((g) => g.graphId),
+      [other],
+    );
+    assert.equal(store.load(String(otherSave.snapshotId)).spec.id, other);
+    assert.deepEqual(store.history(id), []);
+    assert.deepEqual(store.snapshots(id), []);
+    assert.equal(store.replay({ graphId: id, actor: 'mcp', key: 'before', hash: 'missing' }), undefined);
+  });
+  it('upgrades a v1 workspace in place and retries unavailable snapshot files on restart', async () => {
+    const { snapshotId } = await run('save_graph', { label: 'locked' });
+    const file = join(dir, 'graphs', snapshotId + '.desmos.json');
+    store.close();
+    const db = new DatabaseSync(join(dir, 'graphs.sqlite'));
+    db.exec(
+      'DROP TABLE pending_snapshot_deletions; DROP INDEX snapshots_by_graph; PRAGMA user_version=1;',
+    );
+    db.close();
+    store = new Store(dir);
+    assert.equal(store.get(id).revision, 0);
+    assert.equal(store.load(String(snapshotId)).spec.id, id);
+    renameSync(file, file + '.held');
+    mkdirSync(file);
+    assert.equal(store.deleteGraph(id, 0).cleanupPending, true);
+    assert.equal(store.list().length, 0);
+    rmdirSync(file);
+    renameSync(file + '.held', file);
+    store.close();
+    store = new Store(dir);
+    assert(!existsSync(file));
+    assert.equal(store.list().length, 0);
+  });
+  it('finishes an earlier write before checking deletion and rejects queued writes after deletion', async () => {
+    const [changed, stale] = await Promise.all([
+      write(0),
+      run('delete_graph', { expectedRevision: 0, confirm: true }),
+    ]);
+    assert.equal(changed.revision, 1);
+    assert.equal(stale.code, 'REVISION_CONFLICT');
+    const [removed, late] = await Promise.all([
+      run('delete_graph', { expectedRevision: 1, confirm: true }),
+      write(1),
+    ]);
+    assert.equal(removed.deleted, true);
+    assert.equal(late.code, 'GRAPH_NOT_FOUND');
     assert.equal(adapter.mutations, 1);
   });
   it('flushes unsent human changes before an agent write and respects pause', async () => {

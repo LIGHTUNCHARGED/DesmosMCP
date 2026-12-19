@@ -63,6 +63,7 @@ const ALL_EXPECTED_TOOLS = [
   'save_snapshot',
   'list_snapshots',
   'import_graph',
+  'delete_graph',
   'undo_graph',
   'redo_graph',
   'restore_revision',
@@ -101,6 +102,7 @@ const SAMPLE_ARGS_BY_TOOL: Record<string, Record<string, unknown>> = {
   save_snapshot: { graphId: 'g-1', label: 'cp-2' },
   list_snapshots: { graphId: 'g-1' },
   import_graph: { document: { schemaVersion: '1.0', spec: SAMPLE_SPEC } },
+  delete_graph: { graphId: 'g-1', expectedRevision: 2, confirm: true },
   undo_graph: { graphId: 'g-1', expectedRevision: 2 },
   redo_graph: { graphId: 'g-1', expectedRevision: 3 },
   restore_revision: { graphId: 'g-1', expectedRevision: 4, revision: 1 },
@@ -208,6 +210,30 @@ describe('parseTool', () => {
     assert.deepStrictEqual(
       parseTool('remove_expression', { graphId: 'g-1', expectedRevision: 0, id: 'f' }),
       { graphId: 'g-1', expectedRevision: 0, expressionId: 'f' },
+    );
+    assert.deepStrictEqual(
+      parseTool('delete_graph', {
+        graph_id: 'g-9',
+        expected_revision: 4,
+        confirm: true,
+      }),
+      { graphId: 'g-9', expectedRevision: 4, confirm: true },
+    );
+    assert.deepStrictEqual(
+      parseTool('delete_graph', {
+        session_id: 's-9',
+        expected_revision: 0,
+        confirm: true,
+      }),
+      { graphId: 's-9', expectedRevision: 0, confirm: true },
+    );
+    assert.deepStrictEqual(
+      parseTool('delete_graph', {
+        sessionId: 's-10',
+        expectedRevision: 1,
+        confirm: true,
+      }),
+      { graphId: 's-10', expectedRevision: 1, confirm: true },
     );
     assert.deepStrictEqual(
       parseTool('delete_expressions', {
@@ -352,6 +378,77 @@ describe('parseTool', () => {
         operations: Array.from({ length: 201 }, () => ({ op: 'remove_expression', expressionId: 'x' })),
       }),
     );
+    // delete_graph strict confirmation and no idempotencyKey/validationMode/extra fields
+    expectInvalid(() => parseTool('delete_graph', { graphId: 'g-1', expectedRevision: 2 }));
+    expectInvalid(() =>
+      parseTool('delete_graph', { graphId: 'g-1', expectedRevision: 2, confirm: false }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', { graphId: 'g-1', expectedRevision: 2, confirm: 'true' }),
+    );
+    expectInvalid(() => parseTool('delete_graph', { graphId: 'g-1', expectedRevision: 2, confirm: 1 }));
+    expectInvalid(() =>
+      parseTool('delete_graph', { graphId: 'g-1', expectedRevision: -1, confirm: true }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', { graphId: 'g-1', expectedRevision: 1.5, confirm: true }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', {
+        graphId: 'g-1',
+        expectedRevision: 2,
+        confirm: true,
+        idempotencyKey: 'k-1',
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', {
+        graphId: 'g-1',
+        expectedRevision: 2,
+        confirm: true,
+        idempotency_key: 'k-1',
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', {
+        graphId: 'g-1',
+        expectedRevision: 2,
+        confirm: true,
+        validationMode: 'strict',
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', {
+        graphId: 'g-1',
+        expectedRevision: 2,
+        confirm: true,
+        validation_mode: 'draft',
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', {
+        graphId: 'g-1',
+        expectedRevision: 2,
+        confirm: true,
+        force: true,
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', {
+        graphId: 'g-1',
+        graph_id: 'g-2',
+        expectedRevision: 2,
+        confirm: true,
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_graph', {
+        graphId: 'g-1',
+        expectedRevision: 2,
+        expected_revision: 3,
+        confirm: true,
+      }),
+    );
   });
 
   it('throws TypeError when createServer is called without a dispatch function', () => {
@@ -396,6 +493,15 @@ describe('Desmos MCP server', () => {
           revision: 2,
           mimeType: 'image/png',
           data: SAMPLE_PNG_BASE64,
+        };
+      }
+      if (name === 'delete_graph') {
+        return {
+          status: 'applied',
+          graphId: args.graphId,
+          deleted: true,
+          revision: args.expectedRevision,
+          cleanupPending: false,
         };
       }
       return {
@@ -444,6 +550,35 @@ describe('Desmos MCP server', () => {
     const deleteExprs = tools.find((t) => t.name === 'delete_expressions');
     assert.equal(deleteExprs?.annotations?.destructiveHint, true);
     assert.equal(deleteExprs?.annotations?.readOnlyHint, false);
+
+    const deleteGraph = tools.find((t) => t.name === 'delete_graph');
+    assert.ok(deleteGraph, 'missing delete_graph tool');
+    assert.equal(deleteGraph.annotations?.destructiveHint, true);
+    assert.equal(deleteGraph.annotations?.readOnlyHint, false);
+    assert.equal(deleteGraph.annotations?.idempotentHint, false);
+    assert.equal(deleteGraph.annotations?.openWorldHint, false);
+    assert.ok(deleteGraph.description?.includes('irreversibly'));
+    assert.ok(deleteGraph.description?.includes('revision history'));
+    assert.ok(deleteGraph.description?.includes('snapshots'));
+    assert.ok(deleteGraph.description?.includes('live sessions'));
+    assert.ok(deleteGraph.description?.includes('Other graphs'));
+    assert.ok(deleteGraph.description?.includes('downloaded exports'));
+    assert.ok(deleteGraph.description?.includes('confirm: true'));
+    assert.ok(deleteGraph.description?.includes('GRAPH_NOT_FOUND'));
+    assert.ok(deleteGraph.description?.includes('REVISION_CONFLICT'));
+    assert.ok(deleteGraph.description?.includes('UNAUTHORIZED'));
+    assert.equal(deleteGraph.inputSchema.additionalProperties, false);
+    assert.deepStrictEqual([...(deleteGraph.inputSchema.required ?? [])].sort(), [
+      'confirm',
+      'expectedRevision',
+      'graphId',
+    ]);
+    const confirmSchema = (deleteGraph.inputSchema.properties as Record<string, Record<string, unknown>>)
+      ?.confirm;
+    assert.equal(confirmSchema?.const, true);
+    const idempotencyProp = (deleteGraph.inputSchema.properties as Record<string, unknown>)
+      ?.idempotencyKey;
+    assert.equal(idempotencyProp, undefined);
   });
 
   it('dispatches original tool name and canonical args for every tool', async () => {
@@ -527,6 +662,63 @@ describe('Desmos MCP server', () => {
     });
     assert.equal(res.isError, true);
     assert.equal(calls.length, 0);
+  });
+
+  it('enforces delete_graph confirmation, aliases, response envelope, and errors', async () => {
+    const badPayloads = [
+      { graphId: 'g-1', expectedRevision: 2 },
+      { graphId: 'g-1', expectedRevision: 2, confirm: false },
+      { graphId: 'g-1', expectedRevision: 2, confirm: true, idempotencyKey: 'k-1' },
+      { graphId: 'g-1', expectedRevision: 2, confirm: true, validationMode: 'strict' },
+      { graphId: 'g-1', expectedRevision: 2, confirm: true, extra: true },
+    ];
+    for (const bad of badPayloads) {
+      const res = await client.callTool({ name: 'delete_graph', arguments: bad });
+      assert.equal(res.isError, true, `expected delete_graph error for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(calls.length, 0);
+
+    nextDispatch = async (_name, args) => ({
+      status: 'applied',
+      graphId: args.graphId,
+      deleted: true,
+      revision: args.expectedRevision,
+      cleanupPending: true,
+    });
+    const ok = await client.callTool({
+      name: 'delete_graph',
+      arguments: { session_id: 'g-del', expected_revision: 5, confirm: true },
+    });
+    assert.notEqual(ok.isError, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].name, 'delete_graph');
+    assert.deepStrictEqual(calls[0].args, {
+      graphId: 'g-del',
+      expectedRevision: 5,
+      confirm: true,
+    });
+    assert.deepStrictEqual(ok.structuredContent, {
+      status: 'applied',
+      graphId: 'g-del',
+      deleted: true,
+      revision: 5,
+      cleanupPending: true,
+    });
+
+    for (const code of ['GRAPH_NOT_FOUND', 'REVISION_CONFLICT', 'UNAUTHORIZED'] as const) {
+      nextDispatch = async () => ({
+        status: 'error',
+        code,
+        message: `delete_graph failed: ${code}`,
+        graphId: 'g-del',
+      });
+      const failed = await client.callTool({
+        name: 'delete_graph',
+        arguments: { graphId: 'g-del', expectedRevision: 5, confirm: true },
+      });
+      assert.equal(failed.isError, true);
+      assert.equal((failed.structuredContent as Record<string, unknown>).code, code);
+    }
   });
 
   it('returns MCP image blocks for screenshots without duplicating base64 in metadata', async () => {

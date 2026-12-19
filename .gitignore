@@ -19,3 +19,10 @@ npm-debug.log*
 .desmos-mcp/
 coverage/
 test-results/
+
+# Private planning notes and local coding-agent context
+/AGENTS.md
+/agent.md
+/docs/STATUS.md
+/docs/Architecture.md
+/docs/software_requirements_specification_srs.md

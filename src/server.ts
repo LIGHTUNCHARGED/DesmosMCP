@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import {
   McpServer,
   ResourceNotFoundError,
@@ -21,7 +22,8 @@ const SERVER_INSTRUCTIONS = [
   '4. Mutate using batch_mutate (or single-op tools like upsert_expressions, update_expression, set_slider, configure_ticker) with expectedRevision and an idempotencyKey.',
   '5. Verify with validate_graph, evaluate_expression (isolated HelperExpression), and get_screenshot.',
   '6. Persist checkpoints with save_graph and export portable GraphSpec v1.0 documents with export_graph.',
-  'Read desmos://documentation/syntax, desmos://documentation/tools, and desmos://examples/simulations for schemas and patterns.',
+  'Delete a graph only when the user explicitly confirms its permanent removal, including all saved snapshots. Never delete as routine cleanup.',
+  'Read desmos://documentation/agent-guide for worked examples, desmos://documentation/tool-reference for arguments and desmos://examples/simulations for runnable graphs.',
 ].join('\n');
 
 // ---------------------------------------------------------------------------
@@ -100,6 +102,8 @@ const TOOL_WORKFLOW_MD = `# Desmos MCP Tool Workflow & Concurrency Guide
    - \`undo_graph\`, \`redo_graph\`, \`list_revisions\`, \`restore_revision\` (always creates a new revision; history is retained).
    - \`save_graph\` (alias \`save_snapshot\`), \`list_snapshots\`, \`load_graph\` (alias \`restore_snapshot\`).
    - \`export_graph\` / \`import_graph\` for portable \`.desmos.json\` documents (\`GraphSpec.metadata\` is semantic-only).
+
+7. Use delete_graph only after explicit user confirmation for the specific graph and revision. It permanently removes the graph, revisions and workspace snapshots. Pass only graphId, expectedRevision and confirm set to true. Never retry deletion against a newer revision without renewed confirmation.
 
 ## Optimistic Concurrency & Idempotency
 - Each change to an existing graph requires \`graphId\` and \`expectedRevision\` (integer >= 0).
@@ -699,6 +703,24 @@ export function createServer(dispatch: Dispatch): McpServer {
   };
 
   // ---- Static resources ----
+  for (const [slug, title] of [
+    ['agent-guide', 'Desmos MCP agent guide'],
+    ['tool-reference', 'Desmos MCP tool reference'],
+  ] as const) {
+    server.registerResource(
+      'documentation-' + slug,
+      'desmos://documentation/' + slug,
+      { title, mimeType: 'text/markdown' },
+      async (uri) => {
+        const markdown = await readFile(new URL('../docs/' + slug + '.md', import.meta.url), 'utf8');
+        const text = markdown.replace(
+          /\]\((agent-guide|tool-reference)\.md\)/g,
+          '](desmos://documentation/$1)',
+        );
+        return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text }] };
+      },
+    );
+  }
   server.registerResource(
     'graphs',
     'desmos://graphs',

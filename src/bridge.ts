@@ -142,6 +142,9 @@ export function bridge(server: Server, service: GraphService, timeout = 12_000) 
   });
   return {
     pair,
+    revoke(id: string) {
+      for (const [token, pair] of pairs) if (pair.id === id) pairs.delete(token);
+    },
     close() {
       clearInterval(expiry);
       for (const client of ws.clients) client.terminate();

@@ -33,7 +33,7 @@ async function post(path: string, body: object) {
   });
   const result = (await response.json()) as Record<string, unknown>;
   if (!response.ok || result.status === 'error' || result.status === 'rolled_back')
-    throw new Error(String(result.message ?? 'Request failed'));
+    throw new Fault(String(result.code ?? 'REQUEST_FAILED'), String(result.message ?? 'Request failed'));
   return result;
 }
 export function call(name: string, args: Record<string, unknown> = {}) {
@@ -152,6 +152,28 @@ export async function mount(element: HTMLElement, onChange: (view: View) => void
       throw err;
     }
   }
+  function destroy() {
+    if (closed) return;
+    closed = true;
+    clearAnimation();
+    window.clearTimeout(debounce);
+    window.clearTimeout(retry);
+    window.clearInterval(heartbeat);
+    socket?.close();
+    calc?.destroy();
+  }
+  function deleted(reason: string) {
+    if (closed) return;
+    destroy();
+    if (!headless)
+      location.replace(
+        reason === 'GRAPH_NOT_FOUND'
+          ? '/'
+          : reason === 'GRAPH_DELETED_PENDING'
+            ? '/#cleanup-pending'
+            : '/#deleted',
+      );
+  }
   function disconnected(message: string, reconnect: boolean) {
     window.clearInterval(heartbeat);
     if (closed) return;
@@ -165,7 +187,13 @@ export async function mount(element: HTMLElement, onChange: (view: View) => void
       );
   }
   async function connect() {
-    const config = await post('/pair', { graphId, headless });
+    let config;
+    try {
+      config = await post('/pair', { graphId, headless });
+    } catch (error) {
+      if (error instanceof Fault && error.code === 'GRAPH_NOT_FOUND') return deleted(error.code);
+      throw error;
+    }
     if (!calc) calc = await createCalculator(element, String(config.apiKey), changed);
     if (closed) {
       calc.destroy();
@@ -188,13 +216,16 @@ export async function mount(element: HTMLElement, onChange: (view: View) => void
       });
       heartbeat = window.setInterval(() => send({ type: 'event.heartbeat' }), 10000);
     };
-    ws.onclose = (e) =>
+    ws.onclose = (e) => {
+      if (['GRAPH_DELETED', 'GRAPH_DELETED_PENDING', 'GRAPH_NOT_FOUND'].includes(e.reason))
+        return deleted(e.reason);
       disconnected(
         e.reason === 'GRAPH_BUSY'
           ? 'This graph is already open in another tab.'
           : e.reason || 'Connection lost',
         e.code !== 4002 && (e.code !== 4001 || e.reason === 'Execution uncertain'),
       );
+    };
     ws.onmessage = async (e) => {
       const msg = Outgoing.parse(JSON.parse(e.data));
       if (msg.epoch !== epoch || msg.sessionId !== graphId) {
@@ -245,15 +276,5 @@ export async function mount(element: HTMLElement, onChange: (view: View) => void
   } catch (err) {
     disconnected(err instanceof Error ? err.message : 'Could not open calculator', false);
   }
-  return {
-    destroy() {
-      closed = true;
-      clearAnimation();
-      window.clearTimeout(debounce);
-      window.clearTimeout(retry);
-      window.clearInterval(heartbeat);
-      socket?.close();
-      calc?.destroy();
-    },
-  };
+  return { destroy };
 }

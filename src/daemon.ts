@@ -91,6 +91,10 @@ export async function startDaemon(opts: Options) {
   const origin = (service.origin = 'http://' + host);
   const runner = opts.headless ? new Headless(origin) : undefined;
   if (runner) service.startHeadless = (id) => runner.open(id);
+  service.releaseGraph = async (id) => {
+    hub.revoke(id);
+    await runner?.release(id);
+  };
   async function handle(req: IncomingMessage, res: ServerResponse) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');

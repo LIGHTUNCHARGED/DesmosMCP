@@ -84,12 +84,14 @@ const GraphIdField = ExpressionId.describe(
   'Stable graph identifier (aliases accepted: graph_id, sessionId, session_id).',
 );
 
+const ExpectedRevisionField = NonNegativeInt.describe(
+  'Optimistic concurrency guard: must match the latest committed revision returned by ' +
+    'create_graph, get_graph, or the previous mutation (alias: expected_revision).',
+);
+
 const MutationFields = {
   graphId: GraphIdField,
-  expectedRevision: NonNegativeInt.describe(
-    'Optimistic concurrency guard: must match the latest committed revision returned by ' +
-      'create_graph, get_graph, or the previous mutation (alias: expected_revision).',
-  ),
+  expectedRevision: ExpectedRevisionField,
   idempotencyKey: IdempotencyKey.optional().describe(
     'Optional retry-safe mutation key scoped to actor and graph (alias: idempotency_key). ' +
       'Replaying the same key with the same payload returns the prior result.',
@@ -129,6 +131,16 @@ export const ScreenshotResultEnvelope = ToolResultEnvelope.extend({
   byteLength: NonNegativeInt.optional(),
 }).meta({ additionalProperties: true });
 
+export const DeleteGraphResultEnvelope = ToolResultEnvelope.extend({
+  deleted: z.boolean().optional().describe('True when the graph was permanently deleted.'),
+  cleanupPending: z
+    .boolean()
+    .optional()
+    .describe(
+      'True when deferred cleanup of local snapshot files or session resources is still pending.',
+    ),
+}).meta({ additionalProperties: true });
+
 // ---------------------------------------------------------------------------
 // Alias normalization
 // ---------------------------------------------------------------------------
@@ -137,6 +149,11 @@ type AliasMap = Readonly<Record<string, readonly string[]>>;
 
 const GRAPH_ID_ALIASES: AliasMap = {
   graphId: ['graph_id', 'sessionId', 'session_id'],
+};
+
+const DELETE_GRAPH_ALIASES: AliasMap = {
+  ...GRAPH_ID_ALIASES,
+  expectedRevision: ['expected_revision'],
 };
 
 const MUTATION_ALIASES: AliasMap = {
@@ -254,6 +271,13 @@ function normalizeGraphOnlyArgs(raw: unknown): unknown {
     return raw;
   }
   return applyAliases(raw, GRAPH_ID_ALIASES, 'graph arguments');
+}
+
+function normalizeDeleteGraphArgs(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) {
+    return raw;
+  }
+  return applyAliases(raw, DELETE_GRAPH_ALIASES, 'delete_graph');
 }
 
 function normalizeScreenshotArgs(raw: unknown): unknown {
@@ -488,6 +512,22 @@ const ImportGraphSchema = normalizeWithFallback(
         'Portable .desmos.json export document containing schemaVersion "1.0", spec (GraphSpec), ' +
           'optional opaque nativeState, title, description, createdAt, and apiVersion.',
       ),
+    })
+    .strict(),
+);
+
+const DeleteGraphSchema = normalizeWithFallback(
+  normalizeDeleteGraphArgs,
+  z
+    .object({
+      graphId: GraphIdField,
+      expectedRevision: ExpectedRevisionField,
+      confirm: z
+        .literal(true)
+        .describe(
+          'Explicit confirmation required (literal true). Only set true after explicit user intent ' +
+            'to permanently delete the graph and its revision history, snapshots, and live sessions.',
+        ),
     })
     .strict(),
 );
@@ -757,7 +797,7 @@ const OPEN_GRAPH_DESC =
   'Example: { graphId: "<id>" }.';
 
 const GET_GRAPH_STATE_DESC =
-  'Read the full canonical GraphSpec and current state metadata for a graph. ' +
+  'Read the opaque native Desmos state and current metadata. For the editable GraphSpec call get_graph. ' +
   'Use get_graph_summary when you only need a compact overview. Example: { graphId: "<id>" }.';
 
 const GET_GRAPH_SUMMARY_DESC =
@@ -803,6 +843,15 @@ const BATCH_MUTATE_DESC =
   'Example: { graphId: "<id>", expectedRevision: 0, idempotencyKey: "init-1", validationMode: "strict", ' +
   'operations: [{ op: "upsert_expression", expression: { id: "a", type: "expression", latex: "a=2" } }, ' +
   '{ op: "set_viewport", bounds: { left: -5, right: 5, bottom: -5, top: 5 } }] }.';
+
+const DELETE_GRAPH_DESC =
+  'Permanently and irreversibly delete a graph, including its revision history, saved local ' +
+  'snapshots, and live sessions. Other graphs and already-downloaded exports stay intact. ' +
+  'DESTRUCTIVE: require explicit user intent and pass confirm: true (literal true required). ' +
+  'No idempotencyKey or validationMode is accepted. Repeat calls return GRAPH_NOT_FOUND, stale ' +
+  'expectedRevision returns REVISION_CONFLICT, and paused agents receive UNAUTHORIZED. ' +
+  'Returns { status: "applied", graphId, deleted: true, revision, cleanupPending } or a standard error. ' +
+  'Example: { graphId: "<id>", expectedRevision: 4, confirm: true }.';
 
 export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   // Session / graph lifecycle & reads
@@ -982,6 +1031,15 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     inputSchema: ImportGraphSchema,
     outputSchema: ToolResultEnvelope,
     annotations: CREATE_LOCAL,
+  },
+  {
+    name: 'delete_graph',
+    canonicalName: 'delete_graph',
+    title: 'Delete Graph',
+    description: DELETE_GRAPH_DESC,
+    inputSchema: DeleteGraphSchema,
+    outputSchema: DeleteGraphResultEnvelope,
+    annotations: DESTRUCTIVE_WRITE,
   },
 
   // History & snapshot mutations

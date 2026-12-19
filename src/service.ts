@@ -139,6 +139,7 @@ export class GraphService {
   private sessions = new Map<string, Attachment>();
   private launching = new Map<string, Promise<void>>();
   startHeadless?: (id: string) => Promise<void>;
+  releaseGraph?: (id: string) => Promise<void>;
   constructor(
     private store: Store,
     public origin: string,
@@ -357,8 +358,14 @@ export class GraphService {
         .update(JSON.stringify([name, args]))
         .digest('hex'),
     };
-    if (writes.has(name)) {
+    const deleting = name === 'delete_graph';
+    if (deleting && args.confirm !== true) {
+      throw new Fault('INVALID_INPUT', 'Confirm permanent graph deletion first.');
+    }
+    if (writes.has(name) || deleting) {
       if (g.paused && actor !== 'user') throw new Fault('UNAUTHORIZED', 'Agent edits are paused');
+    }
+    if (writes.has(name)) {
       const previous = this.store.replay(op);
       if (previous) return { ...previous, replayed: true };
     }
@@ -370,6 +377,25 @@ export class GraphService {
     }
     if (s && name !== 'open_graph') g = await this.flush(g, s);
     const info = this.info(g);
+    if ((writes.has(name) || deleting) && args.expectedRevision !== g.revision)
+      return {
+        ...info,
+        status: 'error',
+        code: 'REVISION_CONFLICT',
+        currentRevision: g.revision,
+        message: deleting
+          ? 'This graph changed. Review the latest revision before deleting it.'
+          : 'Read the graph before editing it again',
+      };
+    // A cached graph can be deleted without starting a calculator. Disconnect
+    // only after SQLite commits, so a failed deletion keeps the live view.
+    if (deleting) {
+      const { cleanupPending } = this.store.deleteGraph(id, g.revision);
+      this.sessions.delete(id);
+      s?.adapter.disconnect(cleanupPending ? 'GRAPH_DELETED_PENDING' : 'GRAPH_DELETED');
+      await this.releaseGraph?.(id);
+      return { status: 'applied', graphId: id, revision: g.revision, deleted: true, cleanupPending };
+    }
     const ok = { ...info, status: 'ok' };
     switch (name) {
       case 'open_graph':
@@ -437,14 +463,6 @@ export class GraphService {
       };
     }
     if (!writes.has(name)) throw new Fault('INVALID_INPUT', 'Unknown operation');
-    if (args.expectedRevision !== g.revision)
-      return {
-        ...info,
-        status: 'error',
-        code: 'REVISION_CONFLICT',
-        currentRevision: g.revision,
-        message: 'Read the graph before editing it again',
-      };
     let command: Command;
     if (
       ['undo_graph', 'redo_graph', 'restore_revision', 'load_graph', 'restore_snapshot'].includes(name)

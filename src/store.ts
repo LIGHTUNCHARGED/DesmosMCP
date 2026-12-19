@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod/v4';
 import { GraphSpec } from './domain.js';
@@ -68,7 +68,18 @@ export class Store {
   CREATE TABLE snapshots(snapshotId TEXT PRIMARY KEY,graphId TEXT REFERENCES graphs(id),label TEXT,at TEXT,revision INTEGER);
   PRAGMA user_version=1;
   COMMIT;`);
-    else if (version !== 1) throw new Fault('PERSISTENCE_ERROR', 'Unsupported database version');
+    if (version === 0 || version === 1) {
+      this.db.exec(`
+        BEGIN;
+        CREATE TABLE pending_snapshot_deletions(snapshotId TEXT PRIMARY KEY, graphId TEXT NOT NULL);
+        CREATE INDEX snapshots_by_graph ON snapshots(graphId);
+        PRAGMA user_version=2;
+        COMMIT;`);
+    } else if (version !== 2) {
+      this.db.close();
+      throw new Fault('PERSISTENCE_ERROR', 'Unsupported database version');
+    }
+    this.cleanupSnapshots();
     this.db.prepare('UPDATE operations SET result=? WHERE result IS NULL').run(
       JSON.stringify({
         status: 'error',
@@ -142,6 +153,59 @@ export class Store {
   }
   pause(id: string, paused: boolean) {
     this.db.prepare('UPDATE graphs SET paused=? WHERE id=?').run(Number(paused), id);
+  }
+  // The database and filesystem cannot commit together. Record exactly which
+  // files belong to the deleted graph before removing their snapshot rows.
+  deleteGraph(id: string, expectedRevision: number) {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO pending_snapshot_deletions(snapshotId,graphId)
+        SELECT snapshotId,graphId FROM snapshots WHERE graphId=?`,
+        )
+        .run(id);
+      this.db.prepare('DELETE FROM snapshots WHERE graphId=?').run(id);
+      this.db.prepare('DELETE FROM operations WHERE graphId=?').run(id);
+      this.db.prepare('DELETE FROM revisions WHERE graphId=?').run(id);
+      const removed = this.db
+        .prepare('DELETE FROM graphs WHERE id=? AND revision=?')
+        .run(id, expectedRevision);
+      if (!removed.changes) throw new Fault('REVISION_CONFLICT', 'Graph changed before deletion');
+    });
+    try {
+      return { cleanupPending: !this.cleanupSnapshots(id) };
+    } catch {
+      // The graph deletion is durable even if acknowledging cleanup fails.
+      // The pending rows survive until the next startup.
+      return { cleanupPending: true };
+    }
+  }
+  private cleanupSnapshots(graphId?: string) {
+    const pending = this.db
+      .prepare('SELECT snapshotId FROM pending_snapshot_deletions WHERE ? IS NULL OR graphId=?')
+      .all(graphId ?? null, graphId ?? null);
+    if (!pending.length) return true;
+    const done = this.db.prepare('DELETE FROM pending_snapshot_deletions WHERE snapshotId=?');
+    let complete = true;
+    this.transaction(() => {
+      for (const row of pending) {
+        const id = z.uuid().safeParse(row.snapshotId);
+        if (!id.success) {
+          complete = false;
+          continue;
+        }
+        try {
+          unlinkSync(join(this.saves, id.data + '.desmos.json'));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            complete = false;
+            continue;
+          }
+        }
+        done.run(id.data);
+      }
+    });
+    return complete;
   }
   checkpoint(g: Graph) {
     this.db

@@ -3,7 +3,8 @@ import { Fault } from './protocol.js';
 
 export class Headless {
   private browser?: Promise<Browser>;
-  private pages = new Map<string, Page>();
+  // Reserve a slot during launch so a simultaneous deletion can cancel it.
+  private slots = new Map<string, { page?: Page }>();
   constructor(private origin: string) {}
   private async launch() {
     const { chromium } = await import('playwright-core');
@@ -13,44 +14,56 @@ export class Headless {
     for (const channel of channels) {
       try {
         const browser = await chromium.launch({ channel, headless: true });
-        browser.on('disconnected', () => {
-          this.browser = undefined;
-        });
         return browser;
       } catch {
         /* Try the next installed browser. */
       }
     }
-    this.browser = undefined;
     throw new Fault('SESSION_NOT_READY', 'Install Chromium, Chrome or Edge, or open the session URL');
   }
   async open(id: string) {
-    const existing = this.pages.get(id);
-    if (existing) await existing.close();
-    if (this.pages.size >= 6) throw new Fault('GRAPH_BUSY', 'Headless calculator limit reached');
-    const browser = await (this.browser ??= this.launch());
-    const page = await browser.newPage({ viewport: { width: 1366, height: 840 } });
-    this.pages.set(id, page);
-    page.on('close', () => {
-      if (this.pages.get(id) === page) this.pages.delete(id);
-    });
-    page.on('websocket', (ws) =>
-      ws.on('close', () => {
-        void page.close().catch(() => {});
-      }),
-    );
+    if (this.slots.has(id)) await this.release(id);
+    if (this.slots.size >= 6) throw new Fault('GRAPH_BUSY', 'Headless calculator limit reached');
+    const slot: { page?: Page } = {};
+    this.slots.set(id, slot);
+    const current = () => this.slots.get(id) === slot;
     try {
+      const browser = await (this.browser ??= this.launch());
+      if (!current()) return;
+      const page = (slot.page = await browser.newPage({ viewport: { width: 1366, height: 840 } }));
+      if (!current()) return page.close();
+      const release = () => {
+        if (current()) void this.release(id);
+      };
+      page.once('close', release);
+      page.on('websocket', (ws) => ws.once('close', release));
       await page.goto(this.origin + '/session/' + id + '#headless', { waitUntil: 'domcontentloaded' });
       await page.locator('[data-ready="true"]').waitFor({ timeout: 20000 });
-    } catch {
-      await page.close().catch(() => {});
+    } catch (err) {
+      if (current()) await this.release(id);
+      if (err instanceof Fault) throw err;
       throw new Fault(
         'SESSION_NOT_READY',
         'Headless calculator could not attach. Check API access or open the graph URL.',
       );
     }
   }
+  async release(id: string) {
+    const slot = this.slots.get(id);
+    if (!slot) return;
+    this.slots.delete(id);
+    if (!this.slots.size) return this.close();
+    await slot.page?.close().catch(() => {
+      /* The page may already have closed. */
+    });
+  }
   async close() {
-    await (await this.browser)?.close();
+    const pending = this.browser;
+    this.browser = undefined;
+    this.slots.clear();
+    const browser = await pending?.catch(() => undefined);
+    await browser?.close().catch(() => {
+      /* The browser may already be disconnected. */
+    });
   }
 }
