@@ -32,6 +32,49 @@ async function waitForChange(check: () => Promise<boolean>, message: string) {
   } while (Date.now() < deadline);
   assert.fail(message);
 }
+function errnoCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string') {
+    return err.code;
+  }
+  return undefined;
+}
+async function waitForExit(pid: number, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    let detail = '';
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      const code = errnoCode(err);
+      if (code === 'ESRCH') return;
+      if (code !== 'EPERM') throw err;
+      detail = ' (EPERM)';
+    }
+    if (Date.now() >= deadline) {
+      assert.fail(`Timed out waiting for workspace daemon PID ${pid} to exit${detail}`);
+    }
+    await sleep(100);
+  }
+}
+async function removeWorkspace(dir: string) {
+  if (process.platform !== 'win32') {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    return;
+  }
+  const deadline = Date.now() + 5000;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = errnoCode(err);
+      const transient =
+        code === 'EPERM' || code === 'EACCES' || code === 'EBUSY' || code === 'ENOTEMPTY';
+      if (!transient || Date.now() >= deadline) throw err;
+      await sleep(Math.min(100 * (attempt + 1), 500));
+    }
+  }
+}
 test(
   'two stdio clients, real Desmos, headless handoff, manual edit and restart',
   { timeout: 180000 },
@@ -57,14 +100,43 @@ test(
       return client;
     };
     const clients: Client[] = [];
+    const daemonPid = () => {
+      const output = execFileSync(process.execPath, [cli, 'status'], {
+        env,
+        encoding: 'utf8',
+        timeout: 10000,
+      }).trim();
+      if (output === 'Workspace stopped') return undefined;
+      let status: unknown;
+      try {
+        status = JSON.parse(output);
+      } catch {
+        assert.fail(`Unexpected status output: ${output.slice(0, 200)}`);
+      }
+      assert(
+        typeof status === 'object' &&
+          status !== null &&
+          'status' in status &&
+          status.status === 'ok' &&
+          'pid' in status &&
+          typeof status.pid === 'number' &&
+          Number.isSafeInteger(status.pid) &&
+          status.pid > 0 &&
+          status.pid !== process.pid,
+        `Unexpected daemon status: ${output.slice(0, 200)}`,
+      );
+      return status.pid;
+    };
     const stop = async () => {
       await Promise.all(clients.splice(0).map((c) => c.close()));
+      const pid = daemonPid();
+      if (pid === undefined) return;
       execFileSync(process.execPath, [cli, 'stop'], { env, timeout: 10000 });
-      await sleep(800);
+      await waitForExit(pid);
     };
     t.after(async () => {
       await stop();
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+      await removeWorkspace(dir);
     });
     const [first, second] = await Promise.all([connect(), connect()]);
     clients.push(first, second);
