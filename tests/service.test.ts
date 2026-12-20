@@ -4,10 +4,22 @@ import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync } fro
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { Adapter, capabilities, Command, Fault, Frame, Hello, Notice, Reply } from '../src/protocol.js';
-import { GraphService } from '../src/service.js';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  API_VERSION,
+  Adapter,
+  capabilities,
+  Command,
+  Fault,
+  Frame,
+  Hello,
+  Notice,
+  Reply,
+} from '../src/protocol.js';
+import { GraphService, MAX_QUEUE_DEPTH } from '../src/service.js';
 import { Store } from '../src/store.js';
+import { parseTool } from '../src/tools.js';
+import { canonicalJson, DomainError, LIMITS } from '../src/domain.js';
 
 class Mock implements Adapter {
   hello: Hello;
@@ -262,5 +274,454 @@ describe('Workspace graph service', () => {
     store.close();
     store = new Store(dir);
     assert.equal(store.replay(op)?.code, 'EXECUTION_UNCERTAIN');
+  });
+  it('honors retries, conflicts, and input checks before auto-starting headless', async () => {
+    await write(0, 'a=1', 'retry-key');
+    service.detach(adapter);
+    let launches = 0;
+    service.startHeadless = async (target) => {
+      launches++;
+      await service.attach(new Mock(target, 'headless'));
+    };
+
+    // Reordered keys still match canonical idempotency hash without launching headless.
+    const replayed = await service.run('apply_operations', {
+      operations: [{ latex: 'a=1', id: 'a', op: 'set_expression' }],
+      idempotencyKey: 'retry-key',
+      expectedRevision: 0,
+      graphId: id,
+    });
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.revision, 1);
+    assert.equal(launches, 0);
+
+    // Same key with changed payload rejects without launching headless.
+    assert.equal((await write(1, 'a=99', 'retry-key')).code, 'IDEMPOTENCY_CONFLICT');
+    assert.equal(launches, 0);
+
+    // Unresolved pending op fails with EXECUTION_UNCERTAIN without launching headless.
+    const pendingOp = { graphId: id, actor: 'mcp', key: 'pending-key', hash: '' };
+    const pendingArgs = {
+      graphId: id,
+      expectedRevision: 1,
+      idempotencyKey: 'pending-key',
+      operations: [{ op: 'set_expression', id: 'a', latex: 'a=2' }],
+    };
+    const { createHash } = await import('node:crypto');
+    const { canonicalJson } = await import('../src/domain.js');
+    pendingOp.hash = createHash('sha256')
+      .update(canonicalJson(['apply_operations', pendingArgs]))
+      .digest('hex');
+    store.begin(pendingOp);
+    assert.equal((await service.run('apply_operations', pendingArgs)).code, 'EXECUTION_UNCERTAIN');
+    assert.equal(launches, 0);
+
+    // Stale revision, empty redo stack, missing snapshot, bad latex, huge screenshot, bad ops skip headless.
+    assert.equal((await write(0, 'a=5', 'stale-key')).code, 'REVISION_CONFLICT');
+    assert.equal((await run('redo_graph', { expectedRevision: 1 })).code, 'INVALID_INPUT');
+    assert.equal(
+      (await run('load_graph', { expectedRevision: 1, snapshotId: '' })).code,
+      'INVALID_INPUT',
+    );
+    assert.equal((await run('evaluate_expression', { latex: '   ' })).code, 'INVALID_INPUT');
+    assert.equal(
+      (await run('get_screenshot', { width: 4096, height: 4096, targetPixelRatio: 4 })).code,
+      'INVALID_INPUT',
+    );
+    assert.equal(
+      (await run('upsert_expressions', { expectedRevision: 1, expressions: 'not-array' })).code,
+      'INVALID_INPUT',
+    );
+    assert.equal(launches, 0);
+
+    // Valid live write still auto-starts headless as expected.
+    const applied = await write(1, 'a=3', 'live-key');
+    assert.equal(applied.revision, 2);
+    assert.equal(launches, 1);
+  });
+  it('replays exact v0.1 legacy hashes across both replay paths while keeping canonical hashes for new writes', async () => {
+    const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+    const legacyArgs = {
+      graphId: id,
+      expectedRevision: 5,
+      idempotencyKey: 'legacy-done',
+      operations: [{ op: 'set_expression', id: 'a', latex: 'a=1' }],
+    };
+    const legacyJson = JSON.stringify(['apply_operations', legacyArgs]);
+    assert.notEqual(legacyJson, canonicalJson(['apply_operations', legacyArgs]));
+
+    const legacyOp = {
+      graphId: id,
+      actor: 'mcp',
+      key: 'legacy-done',
+      hash: hash(legacyJson),
+    };
+    store.begin(legacyOp);
+    store.finish(legacyOp, {
+      graphId: id,
+      revision: 6,
+      previousRevision: 5,
+      status: 'applied',
+    });
+
+    // Execute path (attached adapter): exact v0.1 request replays without mutating.
+    const execReplay = await service.run('apply_operations', legacyArgs);
+    assert.equal(execReplay.replayed, true);
+    assert.equal(execReplay.revision, 6);
+    assert.equal(adapter.mutations, 0);
+
+    // Scope stays restricted to the same actor.
+    assert.equal((await service.run('apply_operations', legacyArgs, 'user')).code, 'REVISION_CONFLICT');
+    assert.equal(adapter.mutations, 0);
+
+    // Mismatched payload, tool name, or non-identical key order reject without mutating.
+    const changedPayload = {
+      ...legacyArgs,
+      operations: [{ op: 'set_expression', id: 'a', latex: 'a=9' }],
+    };
+    const reorderedLegacy = {
+      operations: [{ latex: 'a=1', id: 'a', op: 'set_expression' }],
+      idempotencyKey: 'legacy-done',
+      expectedRevision: 5,
+      graphId: id,
+    };
+    assert.equal((await service.run('apply_operations', changedPayload)).code, 'IDEMPOTENCY_CONFLICT');
+    assert.equal((await service.run('batch_mutate', legacyArgs)).code, 'IDEMPOTENCY_CONFLICT');
+    assert.equal((await service.run('apply_operations', reorderedLegacy)).code, 'IDEMPOTENCY_CONFLICT');
+    assert.equal(adapter.mutations, 0);
+
+    // Pending legacy record reports EXECUTION_UNCERTAIN without mutating.
+    const pendingArgs = {
+      graphId: id,
+      expectedRevision: 0,
+      idempotencyKey: 'legacy-pending',
+      operations: [{ op: 'set_expression', id: 'a', latex: 'a=2' }],
+    };
+    const pendingLegacyJson = JSON.stringify(['apply_operations', pendingArgs]);
+    assert.notEqual(pendingLegacyJson, canonicalJson(['apply_operations', pendingArgs]));
+    store.begin({
+      graphId: id,
+      actor: 'mcp',
+      key: 'legacy-pending',
+      hash: hash(pendingLegacyJson),
+    });
+    assert.equal((await service.run('apply_operations', pendingArgs)).code, 'EXECUTION_UNCERTAIN');
+    assert.equal(adapter.mutations, 0);
+
+    // New v0.2 writes still store the canonical hash rather than the legacy hash.
+    const freshArgs = {
+      graphId: id,
+      expectedRevision: 0,
+      idempotencyKey: 'v2-canonical',
+      operations: [{ op: 'set_expression', id: 'a', latex: 'a=3' }],
+    };
+    const freshLegacyJson = JSON.stringify(['apply_operations', freshArgs]);
+    const freshCanonicalJson = canonicalJson(['apply_operations', freshArgs]);
+    assert.notEqual(freshLegacyJson, freshCanonicalJson);
+    assert.equal((await service.run('apply_operations', freshArgs)).revision, 1);
+    assert.equal(adapter.mutations, 1);
+    const db = new DatabaseSync(join(dir, 'graphs.sqlite'), { readOnly: true });
+    try {
+      const row = db
+        .prepare('SELECT hash FROM operations WHERE graphId=? AND actor=? AND key=?')
+        .get(id, 'mcp', 'v2-canonical');
+      assert.equal(row?.hash, hash(freshCanonicalJson));
+      assert.notEqual(row?.hash, hash(freshLegacyJson));
+    } finally {
+      db.close();
+    }
+
+    // Precheck path (detached adapter): legacy replay, mismatch, and pending op skip headless launch.
+    service.detach(adapter);
+    let launches = 0;
+    service.startHeadless = async (target) => {
+      launches++;
+      await service.attach(new Mock(target, 'headless'));
+    };
+    const precheckReplay = await service.run('apply_operations', legacyArgs);
+    assert.equal(precheckReplay.replayed, true);
+    assert.equal(precheckReplay.revision, 6);
+    assert.equal((await service.run('apply_operations', changedPayload)).code, 'IDEMPOTENCY_CONFLICT');
+    assert.equal((await service.run('apply_operations', reorderedLegacy)).code, 'IDEMPOTENCY_CONFLICT');
+    assert.equal((await service.run('apply_operations', pendingArgs)).code, 'EXECUTION_UNCERTAIN');
+    assert.equal(launches, 0);
+
+    // Pending legacy record also stays uncertain after restart.
+    store.close();
+    store = new Store(dir);
+    service = new GraphService(store, 'http://127.0.0.1:4317');
+    service.startHeadless = async (target) => {
+      launches++;
+      await service.attach(new Mock(target, 'headless'));
+    };
+    assert.equal((await service.run('apply_operations', pendingArgs)).code, 'EXECUTION_UNCERTAIN');
+    assert.equal(launches, 0);
+  });
+  it('bounds per-session queue growth, coalesces change events, and lets the user pause', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const origRequest = adapter.request.bind(adapter);
+    adapter.request = async (cmd) => {
+      if (cmd.method === 'apply') await gate;
+      return origRequest(cmd);
+    };
+
+    const queued: Promise<Record<string, unknown>>[] = [];
+    for (let i = 0; i < MAX_QUEUE_DEPTH; i++) {
+      queued.push(write(0, `a=${i}`));
+    }
+    const overflow = await write(0, 'a=999');
+    assert.equal(overflow.code, 'GRAPH_BUSY');
+
+    // Rapid stateChanged events coalesce without disconnecting or blowing the queue.
+    const changes: Promise<void>[] = [];
+    for (let seq = 1; seq <= 150; seq++) {
+      changes.push(service.changed(adapter, seq));
+    }
+    assert.equal(adapter.disconnected, undefined);
+
+    // User pause bypasses queue cap.
+    const paused = service.run('pause_access', { graphId: id, paused: true }, 'user');
+    release();
+    const [first, , pauseResult] = await Promise.all([queued[0], Promise.all(changes), paused]);
+    assert.equal(first.revision, 1);
+    assert.equal(pauseResult.paused, true);
+    await Promise.all(queued);
+    assert.equal((await run('get_graph')).paused, true);
+  });
+  it('enforces launch waiter bounds when headless startup is in flight', async () => {
+    service.detach(adapter);
+    let releaseLaunch!: () => void;
+    service.startHeadless = async (target) => {
+      await new Promise<void>((resolve) => {
+        releaseLaunch = resolve;
+      });
+      await service.attach(new Mock(target, 'headless'));
+    };
+    const waiting = Array.from({ length: MAX_QUEUE_DEPTH }, () => run('validate_graph'));
+    const overflow = await run('validate_graph');
+    assert.equal(overflow.code, 'GRAPH_BUSY');
+    releaseLaunch();
+    const results = await Promise.all(waiting);
+    assert.equal(
+      results.every((r) => r.status === 'ok'),
+      true,
+    );
+  });
+  it('enforces stored-state caps and input integrity across import, create, batch, attach, and restore', async () => {
+    const baseSpec = store.get(id).spec;
+
+    // Import rejects oversized spec, invalid nativeState, and non-plain document without persisting.
+    const countBefore = store.list().length;
+    const hugeDoc = {
+      schemaVersion: '1.0',
+      apiVersion: API_VERSION,
+      spec: {
+        ...baseSpec,
+        expressions: Array.from({ length: 240 }, (_, i) => ({
+          id: `e_${i}`,
+          type: 'expression',
+          latex: 'x'.repeat(9_500),
+        })),
+      },
+    };
+    assert.equal((await service.run('import_graph', { document: hugeDoc })).code, 'INVALID_INPUT');
+    const protoState = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
+    const protoRes = await service.run('import_graph', {
+      document: {
+        schemaVersion: '1.0',
+        apiVersion: API_VERSION,
+        spec: baseSpec,
+        nativeState: protoState,
+        secret_extra: 'do_not_leak',
+      },
+    });
+    assert.equal(protoRes.code, 'INVALID_INPUT');
+    assert.ok(!String(protoRes.message).includes('secret_extra'));
+    assert.ok(!String(protoRes.message).includes('polluted'));
+    assert.equal(store.list().length, countBefore);
+
+    // Valid opaque nativeState with undocumented Desmos fields imports cleanly intact.
+    const opaqueState = { version: 11, expressions: { list: [{ id: '1', undocumentedField: 42 }] } };
+    const imported = await service.run('import_graph', {
+      document: {
+        schemaVersion: '1.0',
+        apiVersion: API_VERSION,
+        spec: baseSpec,
+        nativeState: opaqueState,
+      },
+    });
+    assert.equal(imported.status, 'applied');
+    assert.deepEqual(store.get(String(imported.graphId)).nativeState, opaqueState);
+
+    // create_graph rejects non-plain spec and direct service validates fields.
+    assert.equal((await service.run('create_graph', { spec: 'not-object' })).code, 'INVALID_INPUT');
+    assert.equal((await run('save_snapshot', {})).code, 'INVALID_INPUT');
+    assert.equal((await run('save_snapshot', { label: 'bad\nlabel' })).code, 'INVALID_INPUT');
+    assert.equal(
+      (await service.run('pause_access', { graphId: id, paused: 'false' }, 'user')).code,
+      'INVALID_INPUT',
+    );
+    assert.equal(
+      (
+        await run('batch_mutate', {
+          expectedRevision: 0,
+          validationMode: 'bogus',
+          operations: [{ op: 'set_expression', id: 'a', latex: 'a=1' }],
+        })
+      ).code,
+      'INVALID_INPUT',
+    );
+    assert.equal(
+      (
+        await run('apply_operations', {
+          expectedRevision: 0,
+          idempotencyKey: 'bad\nkey',
+          operations: [{ op: 'set_expression', id: 'a', latex: 'a=1' }],
+        })
+      ).code,
+      'INVALID_INPUT',
+    );
+    assert.equal(
+      (await run('delete_expressions', { expectedRevision: 0, expressionIds: {} })).code,
+      'INVALID_INPUT',
+    );
+
+    // Oversized resulting GraphSpec is rejected before touching the calculator or revision.
+    await run('batch_mutate', {
+      expectedRevision: 0,
+      operations: Array.from({ length: 120 }, (_, i) => ({
+        op: 'upsert_expression',
+        expression: { id: `big1_${i}`, type: 'expression', latex: 'a'.repeat(9_500) },
+      })),
+    });
+    const beforeMutations = adapter.mutations;
+    const beforeRevision = store.get(id).revision;
+    const tooBig = await run('batch_mutate', {
+      expectedRevision: beforeRevision,
+      operations: Array.from({ length: 120 }, (_, i) => ({
+        op: 'upsert_expression',
+        expression: { id: `big2_${i}`, type: 'expression', latex: 'b'.repeat(9_500) },
+      })),
+    });
+    assert.equal(tooBig.code, 'INVALID_INPUT');
+    assert.equal(adapter.mutations, beforeMutations);
+    assert.equal(store.get(id).revision, beforeRevision);
+
+    // attach rejects __proto__-bearing recovery snapshot before saving it.
+    service.detach(adapter);
+    const badAttach = new Mock(id);
+    badAttach.hello.recovery = { spec: store.get(id).spec, nativeState: protoState, analysis: {} };
+    await assert.rejects(service.attach(badAttach), { code: 'INVALID_INPUT' });
+    assert.equal(store.snapshots(id).length, 0);
+  });
+  it('avoids leaking graph data in unauthorized or malformed error diagnostics', async () => {
+    await service.run('batch_mutate', {
+      graphId: id,
+      expectedRevision: 0,
+      operations: [{ op: 'set_expression', id: 'secret_expr', latex: 'y=x' }],
+    });
+    await service.run('pause_access', { graphId: id, paused: true }, 'user');
+    const denied = await write(1, 'a=9');
+    assert.equal(denied.code, 'UNAUTHORIZED');
+    assert.equal('title' in denied, false);
+    assert.equal('diagnostics' in denied, false);
+    assert.deepEqual(denied.expressionAnalysis, {});
+
+    const badId = 'secret_graph_token_value_' + 'x'.repeat(LIMITS.maxIdLength);
+    const missing = await service.run('get_graph', { graphId: badId });
+    assert.equal(missing.code, 'INVALID_INPUT');
+    assert.equal('graphId' in missing, false);
+    assert.ok(!JSON.stringify(missing).includes('secret_graph_token_value'));
+  });
+  it('aligns parseTool batch, screenshot, control-char, alias-order, and error-redaction guards', () => {
+    const expectInvalid = (fn: () => unknown) => {
+      assert.throws(fn, (err: unknown) => err instanceof DomainError && err.code === 'INVALID_INPUT');
+    };
+
+    expectInvalid(() =>
+      parseTool('upsert_expressions', {
+        graphId: id,
+        expectedRevision: 0,
+        expressions: Array.from({ length: LIMITS.maxOperationsPerBatch + 1 }, (_, i) => ({
+          id: `e_${i}`,
+          type: 'expression',
+          latex: 'y=x',
+        })),
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('delete_expressions', {
+        graphId: id,
+        expectedRevision: 0,
+        expressionIds: Array.from({ length: LIMITS.maxOperationsPerBatch + 1 }, (_, i) => `e_${i}`),
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('get_screenshot', {
+        graphId: id,
+        width: 4096,
+        height: 4096,
+        targetPixelRatio: 4,
+      }),
+    );
+    expectInvalid(() =>
+      parseTool('set_slider', {
+        graphId: id,
+        expectedRevision: 0,
+        expressionId: 'a',
+        value: 1,
+        idempotencyKey: 'bad\u0007key',
+      }),
+    );
+    expectInvalid(() => parseTool('save_graph', { graphId: id, label: 'bad\nlabel' }));
+    expectInvalid(() =>
+      parseTool('load_graph', { graphId: id, expectedRevision: 0, snapshotId: 'bad\tid' }),
+    );
+
+    // Identical aliases with different key ordering are accepted.
+    assert.deepEqual(
+      parseTool('set_viewport', {
+        graphId: id,
+        expectedRevision: 0,
+        bounds: { left: -5, right: 5, bottom: -3, top: 3 },
+        viewport: { top: 3, bottom: -3, right: 5, left: -5 },
+      }),
+      {
+        graphId: id,
+        expectedRevision: 0,
+        bounds: { left: -5, right: 5, bottom: -3, top: 3 },
+      },
+    );
+
+    // Circular alias payload does not crash with TypeError.
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expectInvalid(() =>
+      parseTool('set_viewport', {
+        graphId: id,
+        expectedRevision: 0,
+        bounds: cyclic,
+        viewport: { left: -1, right: 1, bottom: -1, top: 1 },
+      }),
+    );
+
+    // Unexpected getter error message is not leaked by parseTool.
+    const poisoned: Record<string, unknown> = {};
+    Object.defineProperty(poisoned, 'graphId', {
+      enumerable: true,
+      get() {
+        throw new Error('INTERNAL_SECRET_MESSAGE');
+      },
+    });
+    assert.throws(
+      () => parseTool('get_graph', poisoned),
+      (err: unknown) =>
+        err instanceof DomainError &&
+        err.code === 'INVALID_INPUT' &&
+        !err.message.includes('INTERNAL_SECRET_MESSAGE'),
+    );
   });
 });

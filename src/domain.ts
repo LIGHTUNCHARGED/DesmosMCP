@@ -22,6 +22,20 @@ export const LIMITS = {
   maxTagLength: 64,
   maxMetaStringLength: 64,
   minTickerIntervalMs: 16,
+  maxEvaluateLatexLength: 16_384,
+  maxScreenshotPixels: 16_000_000,
+  maxIdempotencyKeyLength: 200,
+  maxSnapshotIdLength: 200,
+  maxSpecBytes: 2 * 1024 * 1024,
+  maxSpecNodes: 100_000,
+  maxBatchBytes: 4 * 1024 * 1024,
+  maxBatchNodes: 150_000,
+  maxNativeStateBytes: 4 * 1024 * 1024,
+  maxNativeStateDepth: 64,
+  maxNativeStateNodes: 100_000,
+  maxJsonDepth: 32,
+  maxDiagnosticLength: 500,
+  maxDiagnosticIssues: 5,
 } as const;
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -105,6 +119,49 @@ export const ExpressionId = z
     message: 'ID must not contain control characters',
   });
 export type ExpressionId = z.infer<typeof ExpressionId>;
+
+export const IdempotencyKey = z
+  .string()
+  .min(1)
+  .max(LIMITS.maxIdempotencyKeyLength)
+  .refine((value) => value.trim().length > 0, {
+    message: 'idempotencyKey must not be whitespace-only',
+  })
+  .refine((value) => !CONTROL_CHAR_RE.test(value), {
+    message: 'idempotencyKey must not contain control characters',
+  });
+export type IdempotencyKey = z.infer<typeof IdempotencyKey>;
+
+export const SnapshotId = z
+  .string()
+  .min(1)
+  .max(LIMITS.maxSnapshotIdLength)
+  .refine((value) => value.trim().length > 0, {
+    message: 'snapshotId must not be whitespace-only',
+  })
+  .refine((value) => !CONTROL_CHAR_RE.test(value), {
+    message: 'snapshotId must not contain control characters',
+  });
+export type SnapshotId = z.infer<typeof SnapshotId>;
+
+export const SnapshotLabel = z
+  .string()
+  .trim()
+  .min(1)
+  .max(LIMITS.maxTitleLength)
+  .refine((value) => !CONTROL_CHAR_RE.test(value), {
+    message: 'label must not contain control characters',
+  });
+export type SnapshotLabel = z.infer<typeof SnapshotLabel>;
+
+export const EvaluateLatex = z
+  .string()
+  .min(1)
+  .max(LIMITS.maxEvaluateLatexLength)
+  .refine((value) => value.trim().length > 0, {
+    message: 'latex must not be whitespace-only',
+  });
+export type EvaluateLatex = z.infer<typeof EvaluateLatex>;
 
 export const LatexString = z.string().max(LIMITS.maxLatexLength);
 export type LatexString = z.infer<typeof LatexString>;
@@ -483,6 +540,14 @@ export const GraphSpec = z
         });
       }
     }
+
+    const sizeError = validateSpecSize(spec);
+    if (sizeError !== null) {
+      ctx.addIssue({
+        code: 'custom',
+        message: sizeError,
+      });
+    }
   });
 export type GraphSpec = z.infer<typeof GraphSpec>;
 
@@ -490,17 +555,27 @@ export const ExportDocument = z
   .object({
     schemaVersion: SchemaVersion,
     spec: GraphSpec,
-    nativeState: z
-      .record(z.string(), z.unknown())
-      .meta({ additionalProperties: true })
-      .nullable()
-      .optional(),
+    nativeState: z.preprocess(
+      (val) =>
+        isPlainRecord(val) && Object.prototype.hasOwnProperty.call(val, '__proto__') ? false : val,
+      z.record(z.string(), z.unknown()).meta({ additionalProperties: true }).nullable().optional(),
+    ),
     title: z.string().min(1).max(LIMITS.maxTitleLength).optional(),
     description: z.string().max(LIMITS.maxDescriptionLength).optional(),
     createdAt: z.string().max(LIMITS.maxMetaStringLength).optional(),
     apiVersion: z.string().max(LIMITS.maxMetaStringLength).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((doc, ctx) => {
+    const nativeError = validateNativeState(doc.nativeState);
+    if (nativeError !== null) {
+      ctx.addIssue({
+        code: 'custom',
+        message: nativeError,
+        path: ['nativeState'],
+      });
+    }
+  });
 export type ExportDocument = z.infer<typeof ExportDocument>;
 
 export const ExpressionAnalysisEntry = z
@@ -709,13 +784,315 @@ function definedEntries<T extends Record<string, unknown>>(obj: T): Partial<T> {
   return out;
 }
 
-function formatZodIssues(error: z.ZodError): string {
-  return error.issues
-    .map((issue) => {
-      const path = issue.path.length > 0 ? `${issue.path.join('.')}: ` : '';
-      return `${path}${issue.message}`;
-    })
-    .join('; ');
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+interface JsonBudget {
+  readonly maxBytes: number;
+  readonly maxDepth: number;
+  readonly maxNodes: number;
+  readonly rejectProtoKey?: boolean;
+}
+
+type JsonFailureReason = 'type' | 'non_finite' | 'cycle' | 'depth' | 'nodes' | 'bytes' | 'proto_key';
+
+function jsonStringBytes(value: string, maxBytes: number): number {
+  let bytes = 2;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0x22 || code === 0x5c) {
+      bytes += 2;
+    } else if (code < 0x20) {
+      bytes += 6;
+    } else if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) {
+      return maxBytes + 1;
+    }
+  }
+  return bytes;
+}
+
+function inspectJsonValue(value: unknown, budget: JsonBudget): JsonFailureReason | null {
+  type Frame = { kind: 'enter'; value: unknown; depth: number } | { kind: 'exit'; obj: object };
+  const stack: Frame[] = [{ kind: 'enter', value, depth: 0 }];
+  const ancestors = new Set<object>();
+  let nodes = 0;
+  let bytes = 0;
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === 'exit') {
+      ancestors.delete(frame.obj);
+      continue;
+    }
+
+    nodes += 1;
+    if (nodes > budget.maxNodes) {
+      return 'nodes';
+    }
+
+    const current = frame.value;
+    if (current === null || current === undefined) {
+      bytes += 4;
+    } else if (typeof current === 'boolean') {
+      bytes += current ? 4 : 5;
+    } else if (typeof current === 'number') {
+      if (!Number.isFinite(current)) {
+        return 'non_finite';
+      }
+      bytes += String(current).length;
+    } else if (typeof current === 'string') {
+      const remaining = budget.maxBytes - bytes;
+      if (remaining < 2) {
+        return 'bytes';
+      }
+      bytes += jsonStringBytes(current, remaining);
+    } else if (typeof current !== 'object') {
+      return 'type';
+    } else {
+      if (frame.depth > budget.maxDepth) {
+        return 'depth';
+      }
+      if (ancestors.has(current)) {
+        return 'cycle';
+      }
+
+      if (Array.isArray(current)) {
+        if (current.length > budget.maxNodes || nodes + current.length > budget.maxNodes) {
+          return 'nodes';
+        }
+        bytes += 2 + Math.max(0, current.length - 1);
+        if (bytes > budget.maxBytes) {
+          return 'bytes';
+        }
+        ancestors.add(current);
+        stack.push({ kind: 'exit', obj: current });
+        for (let i = current.length - 1; i >= 0; i -= 1) {
+          stack.push({ kind: 'enter', value: current[i], depth: frame.depth + 1 });
+        }
+        continue;
+      }
+
+      if (!isPlainRecord(current)) {
+        return 'type';
+      }
+      if (budget.rejectProtoKey && Object.prototype.hasOwnProperty.call(current, '__proto__')) {
+        return 'proto_key';
+      }
+
+      const keys = Object.keys(current);
+      if (keys.length > budget.maxNodes || nodes + keys.length > budget.maxNodes) {
+        return 'nodes';
+      }
+      bytes += 2;
+      if (bytes > budget.maxBytes) {
+        return 'bytes';
+      }
+
+      ancestors.add(current);
+      stack.push({ kind: 'exit', obj: current });
+      let emitted = 0;
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        const key = keys[i];
+        const prop = current[key];
+        if (prop === undefined) {
+          nodes += 1;
+          if (nodes > budget.maxNodes) {
+            return 'nodes';
+          }
+          continue;
+        }
+        if (emitted > 0) {
+          bytes += 1;
+        }
+        emitted += 1;
+        const remaining = budget.maxBytes - bytes;
+        if (remaining < 3) {
+          return 'bytes';
+        }
+        bytes += jsonStringBytes(key, remaining - 1) + 1;
+        if (bytes > budget.maxBytes) {
+          return 'bytes';
+        }
+        stack.push({ kind: 'enter', value: prop, depth: frame.depth + 1 });
+      }
+      continue;
+    }
+
+    if (bytes > budget.maxBytes) {
+      return 'bytes';
+    }
+  }
+
+  return null;
+}
+
+function formatJsonFailure(label: string, reason: JsonFailureReason): string {
+  switch (reason) {
+    case 'bytes':
+      return `${label} exceeds maximum serialized size`;
+    case 'depth':
+      return `${label} exceeds maximum nesting depth`;
+    case 'nodes':
+      return `${label} exceeds maximum node count`;
+    case 'cycle':
+      return `${label} contains circular references`;
+    case 'non_finite':
+      return `${label} contains non-finite numbers`;
+    case 'proto_key':
+      return `${label} contains disallowed key`;
+    case 'type':
+      return `${label} contains non-JSON values`;
+  }
+}
+
+export function validateSpecSize(value: unknown, label = 'GraphSpec'): string | null {
+  const reason = inspectJsonValue(value, {
+    maxBytes: LIMITS.maxSpecBytes,
+    maxDepth: LIMITS.maxJsonDepth,
+    maxNodes: LIMITS.maxSpecNodes,
+    rejectProtoKey: true,
+  });
+  return reason === null ? null : formatJsonFailure(label, reason);
+}
+
+export function validateBatchSize(value: unknown, label = 'operations'): string | null {
+  const reason = inspectJsonValue(value, {
+    maxBytes: LIMITS.maxBatchBytes,
+    maxDepth: LIMITS.maxJsonDepth,
+    maxNodes: LIMITS.maxBatchNodes,
+    rejectProtoKey: true,
+  });
+  return reason === null ? null : formatJsonFailure(label, reason);
+}
+
+/**
+ * Validates an opaque Desmos nativeState snapshot without mutating or inspecting
+ * undocumented fields. Rejects non-JSON values, cycles, own __proto__ keys, and
+ * payloads exceeding size, depth, or node budgets.
+ */
+export function validateNativeState(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (!isPlainRecord(value)) {
+    return 'nativeState must be a plain object or null';
+  }
+  const reason = inspectJsonValue(value, {
+    maxBytes: LIMITS.maxNativeStateBytes,
+    maxDepth: LIMITS.maxNativeStateDepth,
+    maxNodes: LIMITS.maxNativeStateNodes,
+    rejectProtoKey: true,
+  });
+  return reason === null ? null : formatJsonFailure('nativeState', reason);
+}
+
+/**
+ * Deterministic JSON serialization with sorted object keys for idempotency hashing.
+ */
+export function canonicalJson(value: unknown): string {
+  const ancestors = new Set<object>();
+
+  const encode = (current: unknown): string | undefined => {
+    if (current === undefined) {
+      return undefined;
+    }
+    if (current === null) {
+      return 'null';
+    }
+    if (typeof current === 'boolean') {
+      return current ? 'true' : 'false';
+    }
+    if (typeof current === 'number') {
+      if (!Number.isFinite(current)) {
+        return 'null';
+      }
+      return String(Object.is(current, -0) ? 0 : current);
+    }
+    if (typeof current === 'string') {
+      return JSON.stringify(current);
+    }
+    if (typeof current !== 'object') {
+      throw new DomainError('INVALID_INPUT', 'Request payload contains non-JSON values');
+    }
+    if (ancestors.has(current)) {
+      throw new DomainError('INVALID_INPUT', 'Request payload contains circular references');
+    }
+    ancestors.add(current);
+    try {
+      if (Array.isArray(current)) {
+        return '[' + current.map((item) => encode(item) ?? 'null').join(',') + ']';
+      }
+      if (!isPlainRecord(current)) {
+        throw new DomainError('INVALID_INPUT', 'Request payload contains non-JSON values');
+      }
+      const entries: string[] = [];
+      for (const key of Object.keys(current).sort()) {
+        const encoded = encode(current[key]);
+        if (encoded !== undefined) {
+          entries.push(`${JSON.stringify(key)}:${encoded}`);
+        }
+      }
+      return '{' + entries.join(',') + '}';
+    } finally {
+      ancestors.delete(current);
+    }
+  };
+
+  return encode(value) ?? 'null';
+}
+
+function stripControlChars(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+}
+
+export function formatZodIssues(error: z.ZodError): string {
+  const slice = error.issues.slice(0, LIMITS.maxDiagnosticIssues);
+  const parts = slice.map((issue) => {
+    let pathLabel = '';
+    if (issue.path.length > 0) {
+      if (issue.path[0] === 'nativeState') {
+        pathLabel = 'nativeState: ';
+      } else if (issue.path[0] === 'document' && issue.path[1] === 'nativeState') {
+        pathLabel = 'document.nativeState: ';
+      } else {
+        const safePath = issue.path
+          .slice(0, 8)
+          .map((seg) => stripControlChars(String(seg)).slice(0, 40))
+          .join('.');
+        pathLabel = safePath.length > 0 ? `${safePath}: ` : '';
+      }
+    }
+    const rawMsg = issue.code === 'unrecognized_keys' ? 'Unrecognized field(s)' : issue.message;
+    const msg = stripControlChars(rawMsg).slice(0, 160);
+    return `${pathLabel}${msg}`;
+  });
+  const suffix =
+    error.issues.length > LIMITS.maxDiagnosticIssues
+      ? `; (+${error.issues.length - LIMITS.maxDiagnosticIssues} more)`
+      : '';
+  return (parts.join('; ') + suffix).slice(0, LIMITS.maxDiagnosticLength);
 }
 
 function parseOrThrow<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
@@ -732,6 +1109,14 @@ function parseOrThrow<T>(schema: z.ZodType<T>, value: unknown, label: string): T
  * and returns the validated next GraphSpec.
  */
 export function applyOperations(spec: GraphSpec, operations: Operation[]): GraphSpec {
+  const specError = validateSpecSize(spec);
+  if (specError !== null) {
+    throw new DomainError('INVALID_INPUT', specError);
+  }
+  const batchError = validateBatchSize(operations);
+  if (batchError !== null) {
+    throw new DomainError('INVALID_INPUT', batchError);
+  }
   const working = structuredClone(parseOrThrow(GraphSpec, spec, 'GraphSpec'));
   const validatedOps = structuredClone(parseOrThrow(OperationList, operations, 'operations'));
 

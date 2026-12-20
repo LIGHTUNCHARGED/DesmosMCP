@@ -3,14 +3,39 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod/v4';
 import {
   applyOperations,
+  Bounds,
+  canonicalJson,
+  DomainError,
+  EvaluateLatex,
+  ExportDocument,
+  ExpressionId,
+  formatZodIssues,
   GraphExpression,
   GraphSpec,
+  IdempotencyKey,
+  isPlainRecord,
   LIMITS,
   normalizeTickerMinStep,
   Operation,
+  SnapshotId,
+  SnapshotLabel,
+  validateBatchSize,
+  validateNativeState,
+  validateSpecSize,
 } from './domain.js';
-import { Adapter, Capability, Command, errors, Fault, Frame, Reply } from './protocol.js';
+import { Adapter, Capability, Command, errors, Fault, Reply } from './protocol.js';
 import { Graph, portable, Result, Store, unpack } from './store.js';
+
+export const MAX_QUEUE_DEPTH = 32;
+const MAX_CHANGE_FLUSH_PASSES = 4;
+
+const INFO_ERROR_CODES = new Set([
+  'REVISION_CONFLICT',
+  'SESSION_NOT_READY',
+  'UNSUPPORTED_CAPABILITY',
+  'EXECUTION_UNCERTAIN',
+  'EXPRESSION_ERROR',
+]);
 
 const writes = new Set([
   'apply_operations',
@@ -41,17 +66,115 @@ const liveReads = new Set([
 ]);
 const createNames = ['create_graph', 'create_session', 'import_graph'];
 
+const ScreenshotOptions = z
+  .strictObject({
+    width: z.int().min(1).max(4096).optional(),
+    height: z.int().min(1).max(4096).optional(),
+    targetPixelRatio: z.number().finite().min(0.25).max(4).optional(),
+    mathBounds: Bounds.optional(),
+    format: z.enum(['svg', 'png']).optional(),
+  })
+  .refine(
+    (o) =>
+      (o.width ?? 1000) * (o.height ?? 800) * (o.targetPixelRatio ?? 1) ** 2 <=
+      LIMITS.maxScreenshotPixels,
+    { message: 'Screenshot exceeds 16 megapixels' },
+  );
+
+function assertValid(error: string | null) {
+  if (error !== null) throw new Fault('INVALID_INPUT', error);
+}
+
+function validateFrameBounds(spec: GraphSpec, nativeState: unknown) {
+  assertValid(validateSpecSize(spec));
+  assertValid(validateNativeState(nativeState));
+}
+
+function checkValidationMode(args: Result) {
+  if (
+    args.validationMode !== undefined &&
+    args.validationMode !== 'strict' &&
+    args.validationMode !== 'draft'
+  )
+    throw new Fault('INVALID_INPUT', 'validationMode must be "strict" or "draft"');
+}
+
+function sha256Hex(payload: string) {
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+function buildOp(graphId: string, actor: string, name: string, args: Result) {
+  const hasKey = args.idempotencyKey !== undefined;
+  const key = hasKey ? IdempotencyKey.parse(args.idempotencyKey) : randomUUID();
+  const hash = sha256Hex(canonicalJson([name, args]));
+  return { op: { graphId, actor, key, hash }, hasKey };
+}
+
+function replayOp(store: Store, op: ReturnType<typeof buildOp>['op'], name: string, args: Result) {
+  try {
+    return store.replay(op);
+  } catch (err) {
+    if (!(err instanceof Fault) || err.code !== 'IDEMPOTENCY_CONFLICT') throw err;
+    const legacyHash = sha256Hex(JSON.stringify([name, args]));
+    if (legacyHash === op.hash) throw err;
+    return store.replay({ ...op, hash: legacyHash });
+  }
+}
+
+function parseImportFrame(raw: unknown) {
+  if (!isPlainRecord(raw)) throw new Fault('INVALID_INPUT', 'Expected export document object');
+  if (isPlainRecord(raw.spec)) assertValid(validateSpecSize(raw.spec));
+  if (raw.nativeState !== undefined && raw.nativeState !== null)
+    assertValid(validateNativeState(raw.nativeState));
+  return unpack(ExportDocument.parse(raw));
+}
+
+function parseCreateFrame(args: Result) {
+  if (args.spec !== undefined) {
+    if (!isPlainRecord(args.spec)) throw new Fault('INVALID_INPUT', 'spec must be a plain object');
+    assertValid(validateSpecSize(args.spec));
+    return { spec: args.spec, analysis: {}, nativeState: null };
+  }
+  const {
+    title = 'Untitled graph',
+    description,
+    expressions = [],
+    viewport = { left: -10, right: 10, bottom: -10, top: 10 },
+    settings = {},
+    ticker,
+  } = args;
+  const candidate = {
+    schemaVersion: '1.0',
+    calculatorType: '2d',
+    title,
+    description,
+    expressions,
+    viewport,
+    settings,
+    ticker,
+  };
+  assertValid(validateSpecSize(candidate));
+  return { spec: candidate, analysis: {}, nativeState: null };
+}
+
 export function failure(err: unknown): Result {
-  if (err instanceof Fault) return { status: 'error', code: err.code, message: err.message };
+  if (err instanceof Fault)
+    return {
+      status: 'error',
+      code: err.code,
+      message: err.message.slice(0, LIMITS.maxDiagnosticLength),
+    };
+  if (err instanceof DomainError)
+    return {
+      status: 'error',
+      code: err.code,
+      message: err.message.slice(0, LIMITS.maxDiagnosticLength),
+    };
   if (err instanceof z.ZodError)
     return {
       status: 'error',
       code: 'INVALID_INPUT',
-      message: err.issues
-        .slice(0, 3)
-        .map((i) => i.path.join('.') + ' ' + i.message)
-        .join(', ')
-        .slice(0, 500),
+      message: formatZodIssues(err),
     };
   return { status: 'error', code: 'PERSISTENCE_ERROR', message: 'Could not access workspace data.' };
 }
@@ -62,15 +185,21 @@ function operations(name: string, args: Result) {
   switch (name) {
     case 'apply_operations':
     case 'batch_mutate':
-      list = body.operations as unknown[];
+      if (!Array.isArray(body.operations))
+        throw new Fault('INVALID_INPUT', 'operations must be an array');
+      list = body.operations;
       break;
     case 'upsert_expressions':
+      if (!Array.isArray(body.expressions))
+        throw new Fault('INVALID_INPUT', 'expressions must be an array');
       list = (body.expressions as GraphExpression[]).map((expression) => ({
         op: 'upsert_expression',
         expression,
       }));
       break;
     case 'delete_expressions':
+      if (!Array.isArray(body.expressionIds))
+        throw new Fault('INVALID_INPUT', 'expressionIds must be an array');
       list = (body.expressionIds as string[]).map((expressionId) => ({
         op: 'remove_expression',
         expressionId,
@@ -79,6 +208,7 @@ function operations(name: string, args: Result) {
     default:
       list = [{ op: name, ...body }];
   }
+  assertValid(validateBatchSize(list));
   return z.array(Operation).min(1).max(LIMITS.maxOperationsPerBatch).parse(list);
 }
 function checkSupport(spec: GraphSpec) {
@@ -135,7 +265,9 @@ function expectState(result: Reply, id: string) {
 }
 
 export class GraphService {
-  private queues = new Map<string, Promise<void>>();
+  private queues = new Map<string, { tail: Promise<void>; count: number }>();
+  private launchWaiters = new Map<string, number>();
+  private pendingChanges = new Map<string, { promise: Promise<void>; target: number }>();
   private sessions = new Map<string, Attachment>();
   private launching = new Map<string, Promise<void>>();
   startHeadless?: (id: string) => Promise<void>;
@@ -144,30 +276,41 @@ export class GraphService {
     private store: Store,
     public origin: string,
   ) {}
-  private async serial<T>(id: string, work: () => Promise<T>) {
-    const prev = this.queues.get(id) ?? Promise.resolve();
-    const result = prev.then(work);
-    const tail = result.then(
+  private async serial<T>(id: string, work: () => Promise<T>, bypassLimit = false) {
+    let entry = this.queues.get(id);
+    if (!bypassLimit && (entry?.count ?? 0) >= MAX_QUEUE_DEPTH)
+      throw new Fault('GRAPH_BUSY', 'Too many queued requests for this graph');
+    if (!entry) {
+      entry = { tail: Promise.resolve(), count: 0 };
+      this.queues.set(id, entry);
+    }
+    entry.count++;
+    const result = entry.tail.then(work);
+    entry.tail = result.then(
       () => {},
       () => {},
     );
-    this.queues.set(id, tail);
     try {
       return await result;
     } finally {
-      if (this.queues.get(id) === tail) this.queues.delete(id);
+      entry.count--;
+      if (entry.count === 0 && this.queues.get(id) === entry) this.queues.delete(id);
     }
   }
   async drain() {
-    await Promise.all(this.queues.values());
+    await Promise.all([...this.queues.values()].map((q) => q.tail));
   }
   async checkpointAll() {
     await Promise.allSettled(
       [...this.sessions.keys()].map((id) =>
-        this.serial(id, async () => {
-          const session = this.sessions.get(id);
-          if (session) this.store.checkpoint(await this.flush(this.store.get(id), session));
-        }),
+        this.serial(
+          id,
+          async () => {
+            const session = this.sessions.get(id);
+            if (session) this.store.checkpoint(await this.flush(this.store.get(id), session));
+          },
+          true,
+        ),
       ),
     );
   }
@@ -210,52 +353,80 @@ export class GraphService {
   }
   attach(a: Adapter) {
     const id = a.hello.sessionId;
-    return this.serial(id, async () => {
-      if (a.hello.calculatorType !== '2d' || a.hello.kind === 'extension')
-        throw new Fault('UNSUPPORTED_CAPABILITY', 'Only embedded 2D calculators are supported');
-      requireCaps(a, ['snapshot', 'restore', 'readExpressions']);
-      const existing = this.sessions.get(id);
-      if (existing && (existing.adapter.hello.kind !== 'headless' || a.hello.kind !== 'web-app'))
-        throw new Fault('GRAPH_BUSY', 'Already open in another tab');
-      let g = this.store.get(id);
-      if (existing) {
-        g = await this.flush(g, existing);
-        this.detach(existing.adapter);
-        existing.adapter.disconnect('Replaced by interactive calculator');
-      }
-      if (a.hello.recovery) {
-        if (a.hello.recovery.spec.id !== id)
-          throw new Fault('INVALID_INPUT', 'Mismatched recovery graph');
-        this.store.save({ ...g, ...a.hello.recovery }, 'Recovered browser edits');
-      }
-      const state = expectState(
-        await this.send(a, {
-          method: 'hydrate',
-          spec: g.spec,
-          nativeState: g.nativeState,
-          revision: g.revision,
-        }),
-        id,
-      );
-      g = { ...g, ...state.frame };
-      this.store.checkpoint(g);
-      this.sessions.set(id, { adapter: a, sequence: state.eventSequence });
-      this.announce(
-        g,
-        'system',
-        a.hello.recovery ? 'Reconnected · saved browser edits as a snapshot' : 'Connected',
-      );
-    });
+    return this.serial(
+      id,
+      async () => {
+        if (a.hello.calculatorType !== '2d' || a.hello.kind === 'extension')
+          throw new Fault('UNSUPPORTED_CAPABILITY', 'Only embedded 2D calculators are supported');
+        requireCaps(a, ['snapshot', 'restore', 'readExpressions']);
+        const existing = this.sessions.get(id);
+        if (existing && (existing.adapter.hello.kind !== 'headless' || a.hello.kind !== 'web-app'))
+          throw new Fault('GRAPH_BUSY', 'Already open in another tab');
+        let g = this.store.get(id);
+        if (existing) {
+          g = await this.flush(g, existing);
+          this.detach(existing.adapter);
+          existing.adapter.disconnect('Replaced by interactive calculator');
+        }
+        if (a.hello.recovery) {
+          if (a.hello.recovery.spec.id !== id)
+            throw new Fault('INVALID_INPUT', 'Mismatched recovery graph');
+          validateFrameBounds(a.hello.recovery.spec, a.hello.recovery.nativeState);
+          this.store.save({ ...g, ...a.hello.recovery }, 'Recovered browser edits');
+        }
+        const state = expectState(
+          await this.send(a, {
+            method: 'hydrate',
+            spec: g.spec,
+            nativeState: g.nativeState,
+            revision: g.revision,
+          }),
+          id,
+        );
+        g = { ...g, ...state.frame };
+        this.store.checkpoint(g);
+        this.sessions.set(id, { adapter: a, sequence: state.eventSequence });
+        this.announce(
+          g,
+          'system',
+          a.hello.recovery ? 'Reconnected · saved browser edits as a snapshot' : 'Connected',
+        );
+      },
+      true,
+    );
   }
   detach(a: Adapter) {
     if (this.sessions.get(a.hello.sessionId)?.adapter === a) this.sessions.delete(a.hello.sessionId);
   }
-  async changed(a: Adapter, sequence: number) {
+  changed(a: Adapter, sequence: number): Promise<void> {
     const id = a.hello.sessionId;
-    return this.serial(id, async () => {
-      const s = this.sessions.get(id);
-      if (s?.adapter === a && sequence > s.sequence) await this.flush(this.store.get(id), s);
+    const current = this.sessions.get(id);
+    if (current?.adapter !== a || sequence <= current.sequence) return Promise.resolve();
+    const existing = this.pendingChanges.get(id);
+    if (existing) {
+      if (sequence > existing.target) existing.target = sequence;
+      return existing.promise;
+    }
+    const pending = { target: sequence, promise: Promise.resolve() };
+    pending.promise = this.serial(
+      id,
+      async () => {
+        for (let pass = 0; pass < MAX_CHANGE_FLUSH_PASSES; pass++) {
+          const s = this.sessions.get(id);
+          if (s?.adapter !== a || s.sequence >= pending.target) break;
+          const target = pending.target;
+          const prevSequence = s.sequence;
+          await this.flush(this.store.get(id), s);
+          if (s.sequence <= prevSequence || pending.target <= target || s.sequence >= pending.target)
+            break;
+        }
+      },
+      true,
+    ).finally(() => {
+      if (this.pendingChanges.get(id) === pending) this.pendingChanges.delete(id);
     });
+    this.pendingChanges.set(id, pending);
+    return pending.promise;
   }
   private async flush(g: Graph, s: Attachment) {
     const reply = await this.send(s.adapter, { method: 'read' });
@@ -277,8 +448,48 @@ export class GraphService {
     this.announce(g, 'user', 'edit');
     return g;
   }
+  private precheckBeforeHeadless(id: string, graph: Graph, name: string, args: Result, actor: string) {
+    if (writes.has(name)) {
+      if (graph.paused && actor !== 'user') throw new Fault('UNAUTHORIZED', 'Agent edits are paused');
+      const { op, hasKey } = buildOp(id, actor, name, args);
+      if (hasKey) {
+        const previous = replayOp(this.store, op, name, args);
+        if (previous) return { ...previous, replayed: true };
+      }
+      if (args.expectedRevision !== graph.revision)
+        return {
+          ...this.info(graph),
+          status: 'error',
+          code: 'REVISION_CONFLICT',
+          currentRevision: graph.revision,
+          message: 'Read the graph before editing it again',
+        };
+      if (name === 'undo_graph') {
+        if (!graph.undo.length) throw new Fault('INVALID_INPUT', 'Revision is outside retained history');
+      } else if (name === 'redo_graph') {
+        if (!graph.redo.length) throw new Fault('INVALID_INPUT', 'Revision is outside retained history');
+      } else if (name === 'restore_revision') {
+        const f = this.store.at(id, z.int().nonnegative().parse(args.revision));
+        validateFrameBounds(f.spec, f.nativeState);
+      } else if (name === 'load_graph' || name === 'restore_snapshot') {
+        const f = this.store.load(SnapshotId.parse(args.snapshotId));
+        validateFrameBounds(f.spec, f.nativeState);
+      } else {
+        checkValidationMode(args);
+        operations(name, args);
+      }
+    } else if (name === 'evaluate_expression' || name === 'evaluate_math') {
+      EvaluateLatex.parse(args.latex);
+    } else if (['get_screenshot', 'capture_screenshot', 'export_image'].includes(name)) {
+      const { graphId: _graphId, ...options } = args;
+      ScreenshotOptions.parse(options);
+    }
+    return undefined;
+  }
   async run(name: string, args: Result, actor = 'mcp'): Promise<Result> {
-    const id = String(args.graphId ?? '');
+    const rawId = args.graphId;
+    const validId = typeof rawId === 'string' && ExpressionId.safeParse(rawId).success;
+    const id = validId ? rawId : '';
     try {
       if (name === 'list_graphs')
         return {
@@ -288,38 +499,15 @@ export class GraphService {
             .map((x) => ({ ...x, sessionId: x.graphId, live: this.sessions.has(x.graphId) })),
         };
       if (createNames.includes(name)) {
-        const {
-          title = 'Untitled graph',
-          description,
-          expressions = [],
-          viewport = { left: -10, right: 10, bottom: -10, top: 10 },
-          settings = {},
-          ticker,
-        } = args;
-        const f =
-          name === 'import_graph'
-            ? unpack(args.document)
-            : {
-                spec: args.spec ?? {
-                  schemaVersion: '1.0',
-                  calculatorType: '2d',
-                  title,
-                  description,
-                  expressions,
-                  viewport,
-                  settings,
-                  ticker,
-                },
-                analysis: {},
-                nativeState: null,
-              };
-        const spec = GraphSpec.parse({ ...(f.spec as object), id: randomUUID() });
+        const f = name === 'import_graph' ? parseImportFrame(args.document) : parseCreateFrame(args);
+        const spec = GraphSpec.parse({ ...f.spec, id: randomUUID() });
         if (spec.ticker) spec.ticker.minStepLatex = normalizeTickerMinStep(spec.ticker.minStepLatex);
         if (!f.nativeState) checkSupport(spec);
         const g = this.store.create({ ...f, spec }, actor);
         return { ...this.info(g), status: 'applied' };
       }
-      if (!id) throw new Fault('INVALID_INPUT', 'Missing graphId');
+      if (!validId) throw new Fault('INVALID_INPUT', 'Missing or invalid graphId');
+      const bypassLimit = actor === 'user' && (name === 'pause_access' || name === 'delete_graph');
       const graph = this.store.get(id);
       if (
         (liveReads.has(name) || writes.has(name)) &&
@@ -327,17 +515,34 @@ export class GraphService {
         this.startHeadless &&
         (!graph.paused || actor === 'user')
       ) {
-        let task = this.launching.get(id);
-        if (!task) {
-          task = this.startHeadless(id).finally(() => this.launching.delete(id));
-          this.launching.set(id, task);
+        const early = this.precheckBeforeHeadless(id, graph, name, args, actor);
+        if (early) return early;
+        const queued = this.queues.get(id)?.count ?? 0;
+        const waiting = this.launchWaiters.get(id) ?? 0;
+        if (!bypassLimit && queued + waiting >= MAX_QUEUE_DEPTH)
+          throw new Fault('GRAPH_BUSY', 'Too many queued requests for this graph');
+        this.launchWaiters.set(id, waiting + 1);
+        try {
+          let task = this.launching.get(id);
+          if (!task) {
+            task = this.startHeadless(id).finally(() => this.launching.delete(id));
+            this.launching.set(id, task);
+          }
+          await task;
+        } finally {
+          const next = (this.launchWaiters.get(id) ?? 1) - 1;
+          if (next <= 0) this.launchWaiters.delete(id);
+          else this.launchWaiters.set(id, next);
         }
-        await task;
       }
-      return await this.serial(id, () => this.execute(id, name, args, actor));
+      return await this.serial(id, () => this.execute(id, name, args, actor), bypassLimit);
     } catch (err) {
-      const g = id ? this.safeInfo(id) : {};
-      return { ...g, ...failure(err) };
+      const base = validId
+        ? err instanceof Fault && INFO_ERROR_CODES.has(err.code)
+          ? this.safeInfo(id)
+          : { graphId: id, adapterId: null, expressionAnalysis: {} }
+        : {};
+      return { ...base, ...failure(err) };
     }
   }
   private safeInfo(id: string) {
@@ -350,34 +555,29 @@ export class GraphService {
   private async execute(id: string, name: string, args: Result, actor: string): Promise<Result> {
     let g = this.store.get(id);
     const s = this.sessions.get(id);
-    const op = {
-      graphId: id,
-      actor,
-      key: String(args.idempotencyKey ?? randomUUID()),
-      hash: createHash('sha256')
-        .update(JSON.stringify([name, args]))
-        .digest('hex'),
-    };
+    const isWrite = writes.has(name);
     const deleting = name === 'delete_graph';
     if (deleting && args.confirm !== true) {
       throw new Fault('INVALID_INPUT', 'Confirm permanent graph deletion first.');
     }
-    if (writes.has(name) || deleting) {
+    if (isWrite || deleting) {
       if (g.paused && actor !== 'user') throw new Fault('UNAUTHORIZED', 'Agent edits are paused');
     }
-    if (writes.has(name)) {
-      const previous = this.store.replay(op);
+    const opInfo = isWrite ? buildOp(id, actor, name, args) : undefined;
+    if (opInfo?.hasKey) {
+      const previous = replayOp(this.store, opInfo.op, name, args);
       if (previous) return { ...previous, replayed: true };
     }
     if (name === 'pause_access' && actor === 'user') {
-      g.paused = Boolean(args.paused);
+      if (typeof args.paused !== 'boolean') throw new Fault('INVALID_INPUT', 'paused must be a boolean');
+      g.paused = args.paused;
       this.store.pause(id, g.paused);
       this.announce(g, actor, g.paused ? 'Paused agent edits' : 'Resumed agent edits');
       return { status: 'applied', ...this.info(g) };
     }
     if (s && name !== 'open_graph') g = await this.flush(g, s);
     const info = this.info(g);
-    if ((writes.has(name) || deleting) && args.expectedRevision !== g.revision)
+    if ((isWrite || deleting) && args.expectedRevision !== g.revision)
       return {
         ...info,
         status: 'error',
@@ -426,7 +626,7 @@ export class GraphService {
         return { ...ok, snapshots: this.store.snapshots(id) };
       case 'save_graph':
       case 'save_snapshot': {
-        const snapshotId = this.store.save(g, String(args.label));
+        const snapshotId = this.store.save(g, SnapshotLabel.parse(args.label));
         this.announce(g, actor, name);
         return { ...info, status: 'applied', snapshotId };
       }
@@ -440,20 +640,15 @@ export class GraphService {
     }
     if (name === 'evaluate_expression' || name === 'evaluate_math') {
       requireCaps(a, ['evaluate']);
-      const result = await this.send(a, { method: 'evaluate', ...check, latex: String(args.latex) });
+      const latex = EvaluateLatex.parse(args.latex);
+      const result = await this.send(a, { method: 'evaluate', ...check, latex });
       if (result.kind !== 'evaluation') throw new Fault('INVALID_INPUT', 'Expected an evaluation');
       return { ...ok, value: result.value, defined: result.value !== null };
     }
     if (['get_screenshot', 'capture_screenshot', 'export_image'].includes(name)) {
       requireCaps(a, ['screenshot']);
-      const { graphId, ...options } = args;
-      if (
-        Number(options.width ?? 1000) *
-          Number(options.height ?? 800) *
-          Number(options.targetPixelRatio ?? 1) ** 2 >
-        16_000_000
-      )
-        throw new Fault('INVALID_INPUT', 'Screenshot exceeds 16 megapixels');
+      const { graphId, ...rawOptions } = args;
+      const options = ScreenshotOptions.parse(rawOptions);
       const result = await this.send(a, { method: 'screenshot', ...check, options });
       if (result.kind !== 'image') throw new Fault('INVALID_INPUT', 'Expected an image');
       return {
@@ -462,19 +657,33 @@ export class GraphService {
         mimeType: options.format === 'svg' ? 'image/svg+xml' : 'image/png',
       };
     }
-    if (!writes.has(name)) throw new Fault('INVALID_INPUT', 'Unknown operation');
+    if (!opInfo) throw new Fault('INVALID_INPUT', 'Unknown operation');
+    const { op } = opInfo;
     let command: Command;
     if (
       ['undo_graph', 'redo_graph', 'restore_revision', 'load_graph', 'restore_snapshot'].includes(name)
     ) {
       requireCaps(a, ['restore', 'snapshot']);
-      const rev =
-        name === 'undo_graph' ? g.undo.at(-1) : name === 'redo_graph' ? g.redo.at(-1) : args.revision;
-      const f = args.snapshotId
-        ? this.store.load(String(args.snapshotId))
-        : this.store.at(id, z.int().nonnegative().parse(rev));
+      const f =
+        name === 'load_graph' || name === 'restore_snapshot'
+          ? this.store.load(SnapshotId.parse(args.snapshotId))
+          : this.store.at(
+              id,
+              z
+                .int()
+                .nonnegative()
+                .parse(
+                  name === 'undo_graph'
+                    ? g.undo.at(-1)
+                    : name === 'redo_graph'
+                      ? g.redo.at(-1)
+                      : args.revision,
+                ),
+            );
+      validateFrameBounds(f.spec, f.nativeState);
       command = { method: 'restore', ...check, spec: { ...f.spec, id }, nativeState: f.nativeState };
     } else {
+      checkValidationMode(args);
       const ops = operations(name, args);
       requireCaps(a, needs(ops));
       let spec: GraphSpec;
@@ -483,7 +692,7 @@ export class GraphService {
       } catch (err) {
         throw new Fault(
           'INVALID_INPUT',
-          err instanceof Error ? err.message.slice(0, 300) : 'Invalid operations',
+          err instanceof DomainError ? err.message.slice(0, 300) : 'Invalid operations',
         );
       }
       checkSupport(spec);

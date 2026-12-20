@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import {
@@ -8,7 +9,9 @@ import {
   type GraphSpec as GraphSpecType,
   type Operation,
 } from '../src/domain.js';
+import { VERSION } from '../src/protocol.js';
 import { createCalculator } from '../web/calculator.js';
+import { mount } from '../web/client.js';
 import {
   CalculatorError,
   DESMOS_SCRIPT_BASE_URL,
@@ -991,5 +994,552 @@ describe('createCalculator (mock Desmos v1.12)', () => {
       () => calc.read(),
       (err: unknown) => err instanceof CalculatorError && err.code === 'DESTROYED',
     );
+  });
+
+  it('rejects on missing or stale analysis timeout without failing non-math styling updates', async () => {
+    const mocks = Array.from({ length: 5 }, () => new MockDesmosCalculator());
+    const calcs = [];
+    for (const m of mocks) {
+      installMockDesmos(m);
+      calcs.push(await createCalculator(fakeElement, 'unused', () => {}));
+    }
+    const [missingMock, staleMock, degreeMock, removeMock, nativeMock] = mocks;
+    const [missingCalc, staleCalc, degreeCalc, removeCalc, nativeCalc] = calcs;
+
+    try {
+      const base = makeBaseSpec();
+      // Prime 4 calculators while autoAnalyze is on.
+      await Promise.all([
+        staleCalc.restore(base, null),
+        degreeCalc.restore(base, null),
+        removeCalc.restore(base, null),
+        nativeCalc.restore(base, null),
+      ]);
+
+      const sameNative = nativeMock.getState();
+      const changedNative = structuredClone(sameNative) as {
+        expressions: { list: DesmosExpressionState[] };
+      };
+      changedNative.expressions.list[1].latex = 'y=x^3';
+
+      for (const m of mocks) m.autoAnalyze = false;
+
+      // Non-math styling change and identical-math native restore resolve promptly.
+      await staleCalc.apply(
+        makeBaseSpec({
+          expressions: [
+            base.expressions[0],
+            { id: 'f', type: 'expression', latex: 'y=ax^2', color: '#c74440' },
+          ],
+        }),
+        [{ op: 'set_color', expressionId: 'f', color: '#c74440' }],
+      );
+      await nativeCalc.restore(base, sameNative);
+
+      // Missing analysis, stale math update, degreeMode change, dependency removal,
+      // and changed-math native restore must all reject with EVALUATION_TIMEOUT.
+      const checks = await Promise.allSettled([
+        missingCalc.restore(base, null),
+        staleCalc.apply(
+          makeBaseSpec({
+            expressions: [base.expressions[0], { id: 'f', type: 'expression', latex: 'y=BAD' }],
+          }),
+          [{ op: 'update_expression', expressionId: 'f', patch: { latex: 'y=BAD' } }],
+        ),
+        degreeCalc.apply(makeBaseSpec({ settings: { angleMode: 'degrees', showGrid: true } }), [
+          { op: 'update_settings', settings: { angleMode: 'degrees' } },
+        ]),
+        removeCalc.apply(makeBaseSpec({ expressions: [base.expressions[1]] }), [
+          { op: 'remove_expression', expressionId: 'a' },
+        ]),
+        nativeCalc.restore(
+          makeBaseSpec({
+            expressions: [base.expressions[0], { id: 'f', type: 'expression', latex: 'y=x^3' }],
+          }),
+          changedNative,
+        ),
+      ]);
+
+      for (const [idx, result] of checks.entries()) {
+        assert.equal(result.status, 'rejected', `Case ${idx} must reject on analysis timeout`);
+        assert.ok(
+          result.reason instanceof CalculatorError && result.reason.code === 'EVALUATION_TIMEOUT',
+          `Case ${idx} expected EVALUATION_TIMEOUT, got ${String(result.reason)}`,
+        );
+      }
+      assert.equal(missingMock.expressionAnalysis.f, undefined);
+      assert.equal(staleMock.expressionAnalysis.f?.isError, false);
+      assert.equal(degreeMock.settings.degreeMode, true);
+      assert.equal(removeMock.expressions.length, 1);
+      assert.equal(nativeMock.expressions[1]?.latex, 'y=x^3');
+    } finally {
+      for (const c of calcs) c.destroy();
+    }
+  });
+
+  it('cleans up HelperExpression observers on synchronous observe callbacks and throws', async () => {
+    const calc = await createCalculator(fakeElement, 'unused', () => {});
+
+    mock.evalHook = (_latex, rec) => {
+      rec.helper.numericValue = 7;
+      rec.observers.get(Array.from(rec.observers.keys())[0])?.();
+    };
+    assert.equal(await calc.evaluate('3+4'), 7);
+    assert.equal(mock.helpers[0].observers.size, 0, 'listValue must not leak on sync numeric resolve');
+
+    mock.evalHook = (_latex, rec) => {
+      if (Array.from(rec.observers.keys()).some((k) => k.startsWith('listValue'))) {
+        throw new Error('Observer exploded');
+      }
+    };
+    await assert.rejects(() => calc.evaluate('1+1'), /Observer exploded/);
+    assert.equal(mock.helpers[1].observers.size, 0, 'numProp must unobserve when listProp throws');
+
+    mock.evalHook = undefined;
+    assert.equal(await calc.evaluate('42'), 42);
+    calc.destroy();
+  });
+
+  it('cleans up persistent ticker helper when initial value fails or destroy interrupts start', async () => {
+    const calc = await createCalculator(fakeElement, 'unused', () => {});
+    const base = makeBaseSpec({
+      expressions: [{ id: 't', type: 'expression', latex: 't=0' }],
+    });
+    await calc.restore(base, null);
+
+    // First helper call (probe) succeeds; second helper call (persistent ticker) never populates.
+    let helperCount = 0;
+    mock.evalHook = (_latex, rec) => {
+      helperCount += 1;
+      if (helperCount === 1) {
+        queueMicrotask(() => {
+          rec.helper.numericValue = 1;
+          for (const cb of rec.observers.values()) cb();
+        });
+      }
+    };
+
+    const ticker = {
+      handlerLatex: 't \\to t + 1',
+      minStepLatex: '20',
+      playing: true,
+      open: true,
+    };
+    await assert.rejects(
+      () => calc.apply({ ...base, ticker }, [{ op: 'configure_ticker', ticker }]),
+      (err: unknown) => err instanceof CalculatorError && err.code === 'INVALID_TICKER',
+    );
+    assert.equal(mock.helpers.at(-1)?.observers.size, 0, 'persistent ticker helper must be unobserved');
+    // Subsequent non-ticker apply must not try to restart a dangling activeTicker.
+    mock.evalHook = undefined;
+    const after = await calc.apply(base, [{ op: 'set_color', expressionId: 't', color: '#c74440' }]);
+    assert.equal(after.spec.ticker, undefined);
+
+    // Destroy during ticker probe rejects with DESTROYED and leaves zero observers.
+    mock.evalHook = () => {};
+    const starting = calc.apply({ ...base, ticker }, [{ op: 'configure_ticker', ticker }]);
+    calc.destroy();
+    await assert.rejects(
+      () => starting,
+      (err: unknown) => err instanceof CalculatorError && err.code === 'DESTROYED',
+    );
+    assert.deepStrictEqual(mock.observerCounts(), { props: 0, events: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// web/client.ts mount() reconnect and failure-handling tests (mocked DOM/WS)
+// ---------------------------------------------------------------------------
+
+class FakeWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: FakeWebSocket[] = [];
+
+  readyState = 0;
+  sent: Array<Record<string, unknown>> = [];
+  closedWith: { code?: number; reason?: string } | null = null;
+  onopen: (() => void) | null = null;
+  onclose: ((event: { code: number; reason: string }) => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+
+  constructor(public url: string) {
+    FakeWebSocket.instances.push(this);
+  }
+
+  open() {
+    this.readyState = FakeWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  receive(payload: unknown) {
+    this.onmessage?.({ data: typeof payload === 'string' ? payload : JSON.stringify(payload) });
+  }
+
+  send(data: string) {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(code?: number, reason = '') {
+    if (this.readyState === FakeWebSocket.CLOSED) return;
+    this.readyState = FakeWebSocket.CLOSED;
+    this.closedWith = { code, reason };
+    this.onclose?.({ code: code ?? 1000, reason });
+  }
+}
+
+async function waitUntil(check: () => boolean, label: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await sleep(10);
+  }
+  assert.fail(`Timed out waiting for: ${label}`);
+}
+
+describe('web client mount reliability (mocked WS/fetch/Desmos)', () => {
+  const graphId = '11111111-1111-4111-8111-111111111111';
+  let mock: MockDesmosCalculator;
+  let prevWindow: unknown;
+  let prevLocation: unknown;
+  let prevWebSocket: unknown;
+  let prevFetch: typeof globalThis.fetch;
+  let pairCount = 0;
+  let fetchHook: ((path: string, init?: RequestInit) => Promise<Response>) | undefined;
+
+  beforeEach(() => {
+    resetDesmosLoaderCacheForTests();
+    FakeWebSocket.instances = [];
+    pairCount = 0;
+    fetchHook = undefined;
+    mock = new MockDesmosCalculator();
+    installMockDesmos(mock);
+
+    prevWindow = (globalThis as { window?: unknown }).window;
+    prevLocation = (globalThis as { location?: unknown }).location;
+    prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+    prevFetch = globalThis.fetch;
+
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+    };
+    (globalThis as { location?: unknown }).location = {
+      pathname: `/session/${graphId}`,
+      hash: '',
+      host: '127.0.0.1:4317',
+      replace: () => {},
+    };
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    globalThis.fetch = async (input, init) => {
+      const path = String(input);
+      if (fetchHook) return fetchHook(path, init);
+      pairCount += 1;
+      return new Response(JSON.stringify({ apiKey: 'unused', token: `tok-${pairCount}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+  });
+
+  afterEach(() => {
+    clearGlobalDesmos();
+    resetDesmosLoaderCacheForTests();
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { location?: unknown }).location = prevLocation;
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    globalThis.fetch = prevFetch;
+  });
+
+  const makeSpec = (aVal: number): GraphSpecType => ({
+    schemaVersion: '1.0',
+    id: graphId,
+    title: 'Client Reliability',
+    calculatorType: '2d',
+    expressions: [{ id: 'a', type: 'expression', latex: `a=${aVal}` }],
+    viewport: { left: -10, right: 10, bottom: -10, top: 10 },
+    settings: { angleMode: 'radians', showGrid: true },
+  });
+
+  const makeElement = () => ({ dataset: {} }) as unknown as HTMLElement;
+
+  const hydrateAndCommit = async (ws: FakeWebSocket, spec: GraphSpecType, revision = 0) => {
+    const hello = ws.sent.find((m) => m.type === 'adapter.hello');
+    assert.ok(hello, 'Expected adapter.hello');
+    const epoch = String(hello.epoch);
+    const reqId = randomUUID();
+    ws.receive({
+      protocolVersion: VERSION,
+      sessionId: graphId,
+      epoch,
+      type: 'request',
+      requestId: reqId,
+      params: { method: 'hydrate', revision, spec, nativeState: null },
+    });
+    await waitUntil(
+      () => ws.sent.some((m) => m.type === 'response' && m.requestId === reqId),
+      'hydrate response',
+    );
+    const resp = ws.sent.find((m) => m.type === 'response' && m.requestId === reqId)!;
+    const result = resp.result as { kind: string; eventSequence?: number };
+    if (result.kind === 'state') {
+      ws.receive({
+        protocolVersion: VERSION,
+        sessionId: graphId,
+        epoch,
+        type: 'graph.committed',
+        revision,
+        eventSequence: result.eventSequence,
+        paused: false,
+        actor: 'system',
+        action: 'Connected',
+        status: 'applied',
+      });
+    }
+    return { epoch, resp };
+  };
+
+  it('preserves human edits made between hello and hydrate and retries with recovery', async () => {
+    const client = await mount(makeElement(), () => {});
+    try {
+      await waitUntil(() => FakeWebSocket.instances.length === 1, 'initial socket');
+      const ws1 = FakeWebSocket.instances[0];
+      ws1.open();
+      await hydrateAndCommit(ws1, makeSpec(1), 1);
+
+      // Disconnect cleanly, then reconnect.
+      ws1.close(1006, 'Drop');
+      await waitUntil(() => FakeWebSocket.instances.length === 2, 'reconnect socket');
+      const ws2 = FakeWebSocket.instances[1];
+      ws2.open();
+      const hello2 = ws2.sent.find((m) => m.type === 'adapter.hello')!;
+      assert.equal(hello2.recovery, undefined);
+
+      // Human edits between hello and hydrate!
+      mock.expressions = [{ id: 'a', type: 'expression', latex: 'a=9' }];
+      mock.emitChange({ isUserInitiated: true });
+
+      const { resp } = await hydrateAndCommit(ws2, makeSpec(1), 1);
+      assert.equal((resp.result as { kind: string; code: string }).kind, 'failure');
+      assert.equal((resp.result as { code: string }).code, 'REVISION_CONFLICT');
+      assert.equal(mock.expressions[0]?.latex, 'a=9', 'hydrate must not overwrite newer human edit');
+
+      // Daemon disconnects with 4001 REVISION_CONFLICT; client retries and sends recovery!
+      ws2.close(4001, 'REVISION_CONFLICT');
+      await waitUntil(() => FakeWebSocket.instances.length === 3, 'recovery retry socket');
+      const ws3 = FakeWebSocket.instances[2];
+      ws3.open();
+      const hello3 = ws3.sent.find((m) => m.type === 'adapter.hello') as {
+        recovery?: { spec: GraphSpecType };
+      };
+      assert.ok(hello3.recovery, 'retry hello must include recovery snapshot');
+      assert.equal(
+        (hello3.recovery.spec.expressions[0] as { latex: string }).latex,
+        'a=9',
+        'recovery must carry the preserved human edit',
+      );
+      const { resp: resp3 } = await hydrateAndCommit(ws3, makeSpec(1), 1);
+      assert.equal((resp3.result as { kind: string }).kind, 'state');
+    } finally {
+      client.destroy();
+    }
+  });
+
+  it('ignores stale sockets, preserves dirty state on error commits, and closes malformed frames with 4002', async () => {
+    const client = await mount(makeElement(), () => {});
+    try {
+      await waitUntil(() => FakeWebSocket.instances.length === 1, 'initial socket');
+      const ws1 = FakeWebSocket.instances[0];
+      ws1.open();
+      const { epoch: epoch1 } = await hydrateAndCommit(ws1, makeSpec(1), 1);
+
+      // Reconnect and verify stale ws1 messages/closes do not affect ws2.
+      ws1.close(1006, 'Drop');
+      await waitUntil(() => FakeWebSocket.instances.length === 2, 'second socket');
+      const ws2 = FakeWebSocket.instances[1];
+      ws2.open();
+      const { epoch: epoch2 } = await hydrateAndCommit(ws2, makeSpec(1), 1);
+      assert.notEqual(epoch1, epoch2);
+      ws1.receive({
+        protocolVersion: VERSION,
+        sessionId: graphId,
+        epoch: epoch1,
+        type: 'graph.committed',
+        revision: 99,
+        eventSequence: 0,
+        paused: false,
+        actor: 'system',
+        action: 'stale',
+        status: 'applied',
+      });
+      assert.equal(ws2.closedWith, null);
+
+      // Error status graph.committed does not clear dirty human edit flag.
+      mock.expressions = [{ id: 'a', type: 'expression', latex: 'a=5' }];
+      mock.emitChange({ isUserInitiated: true });
+      ws2.receive({
+        protocolVersion: VERSION,
+        sessionId: graphId,
+        epoch: epoch2,
+        type: 'graph.committed',
+        revision: 1,
+        eventSequence: 1,
+        paused: false,
+        actor: 'system',
+        action: 'apply',
+        status: 'error',
+      });
+      ws2.close(1006, 'Drop');
+      await waitUntil(() => FakeWebSocket.instances.length === 3, 'third socket');
+      const ws3 = FakeWebSocket.instances[2];
+      ws3.open();
+      const hello3 = ws3.sent.find((m) => m.type === 'adapter.hello') as {
+        recovery?: { spec: GraphSpecType };
+      };
+      assert.ok(hello3.recovery, 'error graph.committed must not clear dirty recovery state');
+      assert.equal((hello3.recovery.spec.expressions[0] as { latex: string }).latex, 'a=5');
+
+      // Malformed JSON closes with 4002 instead of throwing unhandled rejection or retrying.
+      ws3.receive('{not valid json');
+      assert.equal(ws3.closedWith?.code, 4002);
+      await sleep(600);
+      assert.equal(FakeWebSocket.instances.length, 3, '4002 close must not auto-reconnect');
+    } finally {
+      client.destroy();
+    }
+
+    // Non-JSON /pair error yields a clean Fault without uncaught SyntaxError.
+    fetchHook = async () => new Response('<html>502</html>', { status: 502 });
+    const views: string[] = [];
+    const badPairClient = await mount(makeElement(), (v) => {
+      if (v.error) views.push(v.error);
+    });
+    badPairClient.destroy();
+    assert.ok(
+      views.some((msg) => msg.includes('502')),
+      `Expected 502 error, got ${views.join(', ')}`,
+    );
+  });
+
+  it('preserves edits during async hydrate and reports EXECUTION_UNCERTAIN on rollback edits', async () => {
+    const client = await mount(makeElement(), () => {});
+    try {
+      await waitUntil(() => FakeWebSocket.instances.length === 1, 'initial socket');
+      const ws1 = FakeWebSocket.instances[0];
+      ws1.open();
+      await hydrateAndCommit(ws1, makeSpec(1), 1);
+
+      // Human edits while async hydrate restore is waiting for expressionAnalysis.
+      ws1.close(1006, 'Drop');
+      await waitUntil(() => FakeWebSocket.instances.length === 2, 'reconnect socket');
+      const ws2 = FakeWebSocket.instances[1];
+      ws2.open();
+      const hello2 = ws2.sent.find((m) => m.type === 'adapter.hello')!;
+      const epoch2 = String(hello2.epoch);
+      const origSetState = mock.setState.bind(mock);
+      const origAuto = mock.autoAnalyze;
+      mock.autoAnalyze = false;
+      let triggeredHydrateEdit = false;
+      mock.setState = (state, options) => {
+        origSetState(state, options);
+        if (!triggeredHydrateEdit) {
+          triggeredHydrateEdit = true;
+          queueMicrotask(() => {
+            mock.expressions = [{ id: 'a', type: 'expression', latex: 'a=11' }];
+            mock.emitChange({ isUserInitiated: true });
+            mock.autoAnalyze = origAuto;
+            mock.setState = origSetState;
+            mock.setExpression({ id: 'a', type: 'expression', latex: 'a=11' });
+          });
+        }
+      };
+      const hydrateReq = randomUUID();
+      ws2.receive({
+        protocolVersion: VERSION,
+        sessionId: graphId,
+        epoch: epoch2,
+        type: 'request',
+        requestId: hydrateReq,
+        params: {
+          method: 'hydrate',
+          revision: 1,
+          spec: makeSpec(1),
+          nativeState: mock.getState(),
+        },
+      });
+      await waitUntil(
+        () => ws2.sent.some((m) => m.type === 'response' && m.requestId === hydrateReq),
+        'hydrate overlap response',
+      );
+      const hydrateResp = ws2.sent.find((m) => m.type === 'response' && m.requestId === hydrateReq)!;
+      assert.equal((hydrateResp.result as { code: string }).code, 'EXECUTION_UNCERTAIN');
+
+      // Retries and carries recovery with the edit made during hydrate.
+      ws2.close(4001, 'EXECUTION_UNCERTAIN');
+      await waitUntil(() => FakeWebSocket.instances.length === 3, 'third socket');
+      const ws3 = FakeWebSocket.instances[2];
+      ws3.open();
+      const hello3 = ws3.sent.find((m) => m.type === 'adapter.hello') as {
+        recovery?: { spec: GraphSpecType };
+      };
+      assert.ok(hello3.recovery, 'retry after hydrate overlap must include recovery');
+      assert.equal((hello3.recovery.spec.expressions[0] as { latex: string }).latex, 'a=11');
+      const { epoch: epoch3 } = await hydrateAndCommit(ws3, makeSpec(11), 2);
+
+      // Fail apply via unsupported folder, then simulate human edit during rollback restore.
+      const prevSetState2 = mock.setState.bind(mock);
+      let injectedRollbackEdit = false;
+      mock.autoAnalyze = false;
+      mock.setState = (state, options) => {
+        prevSetState2(state, options);
+        if (!injectedRollbackEdit) {
+          injectedRollbackEdit = true;
+          queueMicrotask(() => {
+            mock.emitChange({ isUserInitiated: true });
+            mock.autoAnalyze = true;
+            mock.setState = prevSetState2;
+            mock.setExpression({ id: 'a', type: 'expression', latex: 'a=12' });
+          });
+        }
+      };
+      const applyReq = randomUUID();
+      ws3.receive({
+        protocolVersion: VERSION,
+        sessionId: graphId,
+        epoch: epoch3,
+        type: 'request',
+        requestId: applyReq,
+        params: {
+          method: 'apply',
+          baseRevision: 2,
+          eventSequence: 1,
+          spec: {
+            ...makeSpec(11),
+            expressions: [
+              ...makeSpec(11).expressions,
+              { id: 'fld', type: 'folder', title: 'Blocked', collapsed: true },
+            ],
+          },
+          operations: [
+            {
+              op: 'add_expression',
+              expression: { id: 'fld', type: 'folder', title: 'Blocked', collapsed: true },
+            },
+          ],
+          strict: true,
+        },
+      });
+      await waitUntil(
+        () => ws3.sent.some((m) => m.type === 'response' && m.requestId === applyReq),
+        'apply failure response',
+      );
+      const applyResp = ws3.sent.find((m) => m.type === 'response' && m.requestId === applyReq)!;
+      assert.equal((applyResp.result as { kind: string }).kind, 'failure');
+      assert.equal((applyResp.result as { code: string }).code, 'EXECUTION_UNCERTAIN');
+    } finally {
+      client.destroy();
+    }
   });
 });

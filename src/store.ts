@@ -1,6 +1,17 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod/v4';
 import { GraphSpec } from './domain.js';
@@ -16,7 +27,33 @@ export interface Graph extends Frame {
 export type Result = Record<string, unknown>;
 type Op = { graphId: string; actor: string; key: string; hash: string };
 const MAX_HISTORY = 100;
+const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = constants.O_NONBLOCK ?? 0;
 const timestamp = () => new Date().toISOString();
+const errno = (err: unknown) => (err as NodeJS.ErrnoException).code;
+const safely = (fn: () => void) => {
+  try {
+    fn();
+  } catch {
+    /* Preserve primary error. */
+  }
+};
+function ensureRegularFile(path: string, mode: number, label: string) {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | O_NOFOLLOW, mode);
+  } catch (err) {
+    const code = errno(err);
+    if (code === 'ELOOP') throw new Fault('PERSISTENCE_ERROR', `${label} must not be a symbolic link`);
+    if (code !== 'EEXIST') throw err;
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile())
+      throw new Fault('PERSISTENCE_ERROR', `${label} must be a regular file`);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 const Portable = z.object({
   schemaVersion: z.literal('1.0'),
   spec: GraphSpec,
@@ -54,12 +91,15 @@ export class Store {
   private saves: string;
   constructor(dir: string) {
     this.saves = join(dir, 'graphs');
-    mkdirSync(this.saves, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(join(dir, 'graphs.sqlite'));
-    this.db.exec('PRAGMA foreign_keys = ON');
-    const version = this.db.prepare('PRAGMA user_version').get()!.user_version;
-    if (version === 0)
-      this.db.exec(`
+    this.ensureSavesDir(true);
+    const dbPath = join(dir, 'graphs.sqlite');
+    ensureRegularFile(dbPath, 0o600, 'Managed database path');
+    this.db = new DatabaseSync(dbPath);
+    try {
+      this.db.exec('PRAGMA foreign_keys = ON');
+      const version = this.db.prepare('PRAGMA user_version').get()!.user_version;
+      if (version === 0)
+        this.db.exec(`
   BEGIN;
   CREATE TABLE graphs(id TEXT PRIMARY KEY,title TEXT NOT NULL,revision INTEGER NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL,
     undo TEXT NOT NULL,redo TEXT NOT NULL,paused INTEGER NOT NULL DEFAULT 0);
@@ -68,26 +108,40 @@ export class Store {
   CREATE TABLE snapshots(snapshotId TEXT PRIMARY KEY,graphId TEXT REFERENCES graphs(id),label TEXT,at TEXT,revision INTEGER);
   PRAGMA user_version=1;
   COMMIT;`);
-    if (version === 0 || version === 1) {
-      this.db.exec(`
+      if (version === 0 || version === 1) {
+        this.db.exec(`
         BEGIN;
         CREATE TABLE pending_snapshot_deletions(snapshotId TEXT PRIMARY KEY, graphId TEXT NOT NULL);
         CREATE INDEX snapshots_by_graph ON snapshots(graphId);
         PRAGMA user_version=2;
         COMMIT;`);
-    } else if (version !== 2) {
+      } else if (version !== 2) {
+        throw new Fault('PERSISTENCE_ERROR', 'Unsupported database version');
+      }
+      this.cleanupSnapshots();
+      this.db.prepare('UPDATE operations SET result=? WHERE result IS NULL').run(
+        JSON.stringify({
+          status: 'error',
+          code: 'EXECUTION_UNCERTAIN',
+          message:
+            'Daemon stopped during execution. Inspect the graph and recovery snapshots before retrying.',
+        }),
+      );
+    } catch (err) {
       this.db.close();
-      throw new Fault('PERSISTENCE_ERROR', 'Unsupported database version');
+      throw err;
     }
-    this.cleanupSnapshots();
-    this.db.prepare('UPDATE operations SET result=? WHERE result IS NULL').run(
-      JSON.stringify({
-        status: 'error',
-        code: 'EXECUTION_UNCERTAIN',
-        message:
-          'Daemon stopped during execution. Inspect the graph and recovery snapshots before retrying.',
-      }),
-    );
+  }
+  private ensureSavesDir(create = false) {
+    try {
+      const stat = lstatSync(this.saves);
+      if (stat.isSymbolicLink() || !stat.isDirectory())
+        throw new Fault('PERSISTENCE_ERROR', 'Managed graphs path must be a directory');
+    } catch (err) {
+      if (!create || errno(err) !== 'ENOENT') throw err;
+      mkdirSync(this.saves, { recursive: true, mode: 0o700 });
+      this.ensureSavesDir();
+    }
   }
   close() {
     this.db.close();
@@ -98,7 +152,7 @@ export class Store {
       run();
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      safely(() => this.db.exec('ROLLBACK'));
       throw err;
     }
   }
@@ -185,6 +239,7 @@ export class Store {
       .prepare('SELECT snapshotId FROM pending_snapshot_deletions WHERE ? IS NULL OR graphId=?')
       .all(graphId ?? null, graphId ?? null);
     if (!pending.length) return true;
+    this.ensureSavesDir();
     const done = this.db.prepare('DELETE FROM pending_snapshot_deletions WHERE snapshotId=?');
     let complete = true;
     this.transaction(() => {
@@ -275,16 +330,81 @@ export class Store {
       .all(id);
   }
   save(g: Graph, label: string) {
+    this.ensureSavesDir();
     const snapshotId = randomUUID();
-    writeFileSync(
-      join(this.saves, snapshotId + '.desmos.json'),
-      JSON.stringify(portable(g), null, 2) + '\n',
-      { flag: 'wx', mode: 0o600 },
-    );
-    this.db
-      .prepare('INSERT INTO snapshots VALUES(?,?,?,?,?)')
-      .run(snapshotId, g.spec.id, label, timestamp(), g.revision);
+    const filePath = join(this.saves, snapshotId + '.desmos.json');
+    const data = JSON.stringify(portable(g), null, 2) + '\n';
+    if (Buffer.byteLength(data, 'utf8') > MAX_SNAPSHOT_BYTES)
+      throw new Fault('PERSISTENCE_ERROR', 'Snapshot exceeds maximum allowed size');
+    let fd: number | undefined;
+    let created = false;
+    try {
+      this.transaction(() => {
+        this.db
+          .prepare('INSERT INTO snapshots VALUES(?,?,?,?,?)')
+          .run(snapshotId, g.spec.id, label, timestamp(), g.revision);
+        fd = openSync(
+          filePath,
+          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | O_NOFOLLOW,
+          0o600,
+        );
+        created = true;
+        writeFileSync(fd, data, 'utf8');
+        try {
+          fsyncSync(fd);
+        } catch (err) {
+          if (errno(err) !== 'EINVAL' && errno(err) !== 'ENOTSUP') throw err;
+        }
+        const openFd = fd;
+        fd = undefined;
+        closeSync(openFd);
+      });
+    } catch (err) {
+      if (fd !== undefined) {
+        const openFd = fd;
+        fd = undefined;
+        safely(() => closeSync(openFd));
+      }
+      if (created) safely(() => unlinkSync(filePath));
+      throw err;
+    }
     return snapshotId;
+  }
+  private readSnapshot(snapshotId: string) {
+    this.ensureSavesDir();
+    const filePath = join(this.saves, snapshotId + '.desmos.json');
+    const check = (stat: { isFile(): boolean; isSymbolicLink(): boolean; size: number }) => {
+      if (stat.isSymbolicLink())
+        throw new Fault('PERSISTENCE_ERROR', 'Snapshot must not be a symbolic link');
+      if (!stat.isFile()) throw new Fault('PERSISTENCE_ERROR', 'Snapshot must be a regular file');
+      if (stat.size > MAX_SNAPSHOT_BYTES)
+        throw new Fault('PERSISTENCE_ERROR', 'Snapshot exceeds maximum allowed size');
+    };
+    let fd: number | undefined;
+    try {
+      check(lstatSync(filePath));
+      fd = openSync(filePath, constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+      check(fstatSync(fd));
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for (;;) {
+        const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_SNAPSHOT_BYTES + 1 - total));
+        const read = readSync(fd, chunk, 0, chunk.length, null);
+        if (read === 0) break;
+        total += read;
+        if (total > MAX_SNAPSHOT_BYTES)
+          throw new Fault('PERSISTENCE_ERROR', 'Snapshot exceeds maximum allowed size');
+        chunks.push(chunk.subarray(0, read));
+      }
+      return Buffer.concat(chunks, total).toString('utf8');
+    } catch (err) {
+      if (err instanceof Fault) throw err;
+      if (errno(err) === 'ELOOP')
+        throw new Fault('PERSISTENCE_ERROR', 'Snapshot must not be a symbolic link');
+      throw new Fault('PERSISTENCE_ERROR', 'Could not read snapshot file');
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
   }
   load(snapshotId: string) {
     if (
@@ -292,6 +412,6 @@ export class Store {
       !this.db.prepare('SELECT 1 FROM snapshots WHERE snapshotId=?').get(snapshotId)
     )
       throw new Fault('INVALID_INPUT', 'Unknown snapshot');
-    return unpack(JSON.parse(readFileSync(join(this.saves, snapshotId + '.desmos.json'), 'utf8')));
+    return unpack(JSON.parse(this.readSnapshot(snapshotId)));
   }
 }

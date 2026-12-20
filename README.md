@@ -1,146 +1,178 @@
 # Desmos MCP
 
-Give an AI agent a live 2D graph you can edit together. Desmos MCP connects a local MCP client to the official Desmos Graphing Calculator. Open a graph in your browser, drag a point or change a slider, and the agent can read the result before its next edit.
+Create a 2D graph from an AI client, change a slider in the browser, then ask the agent to inspect the same graph. The MCP gateway and the official Desmos calculator share a persistent local workspace.
 
-[Set up with an agent](#set-up-with-an-agent) · [Manual setup](#manual-setup) · [Agent guide](docs/agent-guide.md) · [Tool reference](docs/tool-reference.md)
+[Connect an MCP client](#connect-an-mcp-client) · [Setup prompt](#setup-prompt) · [Agent guide](docs/agent-guide.md) · [Tool reference](docs/tool-reference.md) · [Security](#security-and-data)
 
-> **Try it**
->
-> Create a projectile simulation with sliders for gravity, launch angle and speed. Show the trajectory and a moving ball. Verify the range for 20 m/s at 45° with gravity 9.81 m/s², then give me the interactive graph URL.
-
-## Set up with an agent
-
-Copy the entire prompt below into a coding agent that has access to your computer and MCP client settings. It covers installation, configuration and a test in a separate workspace.
-
-```text
-Install Desmos MCP from https://github.com/LIGHTUNCHARGED/DesmosMCP.git
-and connect it to the MCP client I am using. Work through the steps and
-verify the result. Keep my other MCP servers, settings and graphs intact.
-
-1. Identify the target client and OS. If several clients are plausible,
-   ask which one to configure. Check for Git, Node.js 24 or newer and npm.
-   Find the absolute Node executable path with node -p "process.execPath".
-   Use an existing suitable Node installation when possible.
-
-2. Reuse an existing checkout if its origin matches the repository above.
-   Otherwise clone it into a stable user-owned directory. Never overwrite
-   another project or discard local edits. Work from the repository root.
-   Read README.md and docs/agent-guide.md.
-
-3. Run npm ci, npm run build, npm run typecheck and npm test. Verify
-   dist/index.js and dist/web/index.html exist. Resolve the absolute entry
-   path with node -p "require('node:path').resolve('dist/index.js')".
-   Fix environment or dependency issues before continuing.
-
-4. Enable headless use unless I requested browser-only mode. Look for
-   Playwright Chromium, Chrome or Edge. If none is available, run
-   npx playwright install chromium. With browser and network access,
-   run npm run test:e2e. It uses temporary workspaces and tests real
-   calculator interactions, including deletion of disposable graphs.
-   If the live check cannot run, report the reason and which tests passed.
-
-5. Configure the client's local stdio server named desmos. Use the client's
-   supported configuration editor, CLI or file format. Back up a file before
-   editing it. Merge this entry without replacing unrelated settings.
-   Use the actual paths from steps 1 and 3, with no placeholders left.
-     command = absolute Node executable
-     args = [absolute path to dist/index.js, "mcp"]
-     env = { "DESMOS_HEADLESS": "1" }
-   For browser-only use, omit DESMOS_HEADLESS. Preserve a configured
-   DESMOS_WORKSPACE and any existing API key. Never print a key or put it
-   in source control. Use the same workspace and mode for every launch.
-   Run Node directly. Keep stdout available for MCP JSON-RPC.
-
-6. With those same environment settings, run node dist/index.js status.
-   If stopped, run node dist/index.js start and check status again. Reuse a
-   compatible daemon. If an older daemon needs restarting, protect active
-   edits first and use the project's stop and start commands. Do not kill
-   unrelated processes. Report the actual local URL, which may vary.
-
-7. Reload the client's MCP connection when supported. Verify that the client
-   discovers create_graph, get_graph, batch_mutate and evaluate_math. Call
-   list_graphs without printing private graph data and read the resource
-   desmos://documentation/agent-guide if resources are supported. Never
-   delete or modify an existing graph to verify setup. If the host requires
-   a manual reload, explain that single remaining step and distinguish
-   local test results from verified client connectivity.
-
-8. Return the install path, client configuration location, workspace URL,
-   headless status, tests run and any remaining issue. Give me a short
-   first graph prompt. Do not publish packages or change remote repositories.
-```
-
-## Manual setup
-
-Use **Node.js 24+** and npm. The calculator loads the [Desmos JavaScript API](https://www.desmos.com/api/v1.12/docs/index.html) over the network. Graphs, revisions and snapshots stay on your machine.
+## Run with npx
 
 ```sh
-git clone https://github.com/LIGHTUNCHARGED/DesmosMCP.git
-cd DesmosMCP
-npm ci
-npm run build
+npx --yes --allow-git=root --ignore-scripts "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0" open
 ```
 
-For browser-only use, run `node dist/index.js open` and pick a preset. For autonomous evaluation and screenshots, set `DESMOS_HEADLESS=1` **before the first launch**. Use `$env:DESMOS_HEADLESS='1'` in PowerShell or `export DESMOS_HEADLESS=1` in a POSIX shell. The runner tries Playwright Chromium, Chrome and Edge. If none is installed, run `npx playwright install chromium`.
+This opens the workspace in your browser. Pick a preset or start a blank graph. The compiled server, web app and guides come from the **v0.2.0 release**. You can skip cloning, building and global installation.
 
-### Connect your client
+You need **Node.js 24 or newer**, npm with `npx`, and access to GitHub and the npm registry. Have Git installed for the GitHub package specifier. No GitHub or npm login is required. The first launch downloads the package and its runtime dependencies. The calculator loads the [Desmos API](https://www.desmos.com/api/v1.12/docs/index.html) over the network.
 
-For [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers), [Cursor](https://cursor.com/guides/coding-agent-mcp) or Windsurf, merge the following into the client's MCP configuration. Replace the example path with the absolute path to your build. Use the full Node executable path if the desktop client cannot find `node`.
+The [npm Git setting](https://docs.npmjs.com/cli/v12/using-npm/config/#allow-git) applies only to this command. The release has no install scripts. The Git URL selects this repository explicitly. This distribution uses a prebuilt GitHub tag. Do not substitute an unverified npm package with a similar name.
+
+To check the installed version without starting a workspace, replace `open` with `--version`. The expected output is `0.2.0`.
+
+## Connect an MCP client
+
+For an AI agent to call the tools, configure a **stdio** server. You can do this directly without running `open` first. The gateway starts the workspace automatically. Merge the `desmos` entry into your client’s existing configuration and reload its MCP connection.
 
 ```json
 {
   "mcpServers": {
     "desmos": {
-      "command": "node",
-      "args": ["/absolute/path/to/DesmosMCP/dist/index.js", "mcp"],
+      "command": "npx",
+      "args": [
+        "--yes",
+        "--allow-git=root",
+        "--ignore-scripts",
+        "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0",
+        "mcp"
+      ],
       "env": { "DESMOS_HEADLESS": "1" }
     }
   }
 }
 ```
 
-On Windows, forward slashes work in JSON paths such as `C:/projects/DesmosMCP/dist/index.js`. For [Claude Code](https://code.claude.com/docs/en/mcp) on macOS or Linux, run the following from the checkout.
+This format is suitable for clients with an `mcpServers` block such as [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers) and [Cursor](https://cursor.com/guides/coding-agent-mcp). In a graphical server editor, enter each argument separately. If a Windows client cannot resolve `npx`, use `npx.cmd` where the client supports command shims, or launch `node` with the absolute path to `npm/bin/npx-cli.js` followed by the same arguments.
 
-```sh
-claude mcp add --transport stdio desmos -- node "$PWD/dist/index.js" mcp
+**Headless mode** lets agents evaluate math and take screenshots before anyone opens a browser. It requires an installed Chrome, Edge or compatible Playwright Chromium. The first launch determines the daemon settings. If you already ran `open` in browser-only mode, save current work and stop that daemon before starting your configured client. For browser-only use, omit the `env` entry and open the graph URL before editing it.
+
+### First check
+
+Ask your agent to call `list_graphs` and read `desmos://documentation/agent-guide`. An empty list is valid. Then try this prompt.
+
+> Create a projectile simulation with sliders for gravity, launch angle and speed. Show the trajectory and a moving ball. Verify the range for 20 m/s at 45° with gravity 9.81 m/s². Give me the interactive URL and leave the simulation paused.
+
+The expected range is about **40.77 m** without air resistance. Change a slider and ask the agent to inspect the new value. The [agent guide](docs/agent-guide.md) includes the exact JSON. The [reference](docs/tool-reference.md) covers 36 tools including aliases, resources and prompts.
+
+## Setup prompt
+
+Copy this into a coding agent that can edit the target client’s settings.
+
+```text
+Install Desmos MCP v0.2.0 for the MCP client I am using. Complete and
+verify the setup while preserving other servers, settings and saved graphs.
+
+1. Identify the client and operating system. If the target client is unclear,
+   ask which one. Check node --version, npm --version, npx --version and
+   git --version. Use Node 24 or newer. Locate the executables using the
+   client's actual environment.
+
+2. Check that Git can read the release with
+   git ls-remote --exit-code https://github.com/LIGHTUNCHARGED/DesmosMCP.git refs/tags/npx-v0.2.0
+   This is a public repository. Do not request a token, put credentials
+   in a URL, or change global Git or npm security settings.
+   If Git access is unavailable, use the local release archive from the
+   README if already downloaded. Do not install an unverified namesake.
+
+3. Verify the distribution with
+   npx --yes --allow-git=root --ignore-scripts "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0" --version
+   Expect 0.2.0. This check should not start a daemon. Keep the flags
+   before the package spec. No source checkout or build is needed.
+
+4. Configure one local stdio server named desmos. Use the client's supported
+   editor or CLI, or back up its config before merging these settings.
+   command = npx
+   args = ["--yes", "--allow-git=root", "--ignore-scripts",
+           "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0", "mcp"]
+   Set DESMOS_HEADLESS=1 if Chrome, Edge or Playwright Chromium is available
+   and I want autonomous use. Otherwise use browser-only mode. Preserve
+   DESMOS_WORKSPACE and existing API keys. Keep keys out of the transcript.
+   Use the local archive variant instead when Git access is unavailable.
+
+5. With the same environment, run the version command from step 3 with
+   status in place of --version. Reuse a compatible running daemon. If
+   the version or mode needs to change, protect active edits first and
+   use stop before reconnecting. Do not terminate unrelated processes.
+
+6. Reload the MCP connection. Confirm that tools/list includes create_graph,
+   get_graph, batch_mutate, evaluate_math and capture_screenshot. Call
+   list_graphs without displaying private content. Read the MCP resource
+   desmos://documentation/agent-guide if supported. Do not alter or delete
+   any existing graph for setup. Distinguish verified client access from a
+   successful CLI check. If manual reload is required, give the exact step.
+
+7. Report the installed version, client configuration location, local URL,
+   browser mode, checks passed and any remaining issue. Do not publish
+   anything or change repository visibility.
 ```
 
-Reload the MCP connection. Ask the agent to call `list_graphs` and read `desmos://documentation/agent-guide`. An empty list is valid. The [agent guide](docs/agent-guide.md) walks through a slider, a simulation and a targeted repair. The [tool reference](docs/tool-reference.md) lists exact fields, aliases, resources and errors.
+## Manage the workspace
 
-## Manage your workspace
+Substitute the desired command for `open` in the first example.
 
-Each MCP client launches a small stdio gateway. Clients using the same workspace share one local daemon. Closing a chat leaves your graphs available.
-
-| Run from the checkout | Result |
+| Command | Behavior |
 | --- | --- |
-| `node dist/index.js open` | Open the local workspace in your browser. |
-| `node dist/index.js start` | Start or reuse the daemon and print its URL. |
-| `node dist/index.js status` | Check the URL, PID and headless mode. |
-| `node dist/index.js stop` | Stop the daemon and its headless pages. Saved graphs stay on disk. |
-| `node dist/index.js mcp` | Serve an MCP client over stdio. This is the default command. |
-| `node dist/index.js daemon` | Run in the foreground with startup diagnostics. |
+| `--version`, `--help` | Inspect the package without starting a daemon. |
+| `open` | Start or reuse the daemon and open its browser workspace. |
+| `start` | Print the local URL and leave the daemon running. |
+| `mcp` | Serve MCP over stdio. This is the default command. |
+| `status` | Report the actual URL, PID, version and running mode, or report a stopped workspace. |
+| `stop` | Close the daemon and headless pages. Saved graphs remain on disk. |
+| `daemon` | Run in the foreground for diagnostics. |
 
-**Keep a backup.** Use History to save a named snapshot or restore an earlier revision. Use Export to download a portable `.desmos.json` file or an image. Pause agent blocks agent edits, including deletion.
+Use the same `DESMOS_WORKSPACE` for all clients that should share graphs. Each client has its own gateway. Closing a chat leaves the daemon running.
 
-**Delete a graph.** Select the trash icon in Saved graphs or the sessions sidebar. Check the title and short ID before confirming, especially if titles repeat. Deletion closes the connected calculator and permanently removes the graph, its revisions and all workspace snapshots. Downloaded exports and other graphs are unaffected. If the graph changed, review its new revision and confirm again. A locked snapshot file is retried at the next daemon startup.
-
-### Configuration
-
-The first launch determines daemon settings. Restart the daemon after changing them. Use the same workspace path for the CLI and all clients.
-
-| Variable | Behavior |
+| Environment variable | Behavior |
 | --- | --- |
-| `DESMOS_WORKSPACE` | Defaults to `~/.desmos-mcp`. Holds SQLite history, a private daemon descriptor and named snapshots under `graphs/`. |
-| `DESMOS_PORT` | Defaults to loopback port 4317 with automatic fallback if busy. Use 0 for an OS-assigned port. |
-| `DESMOS_HEADLESS` | Set to 1 for on-demand hidden calculators. Opening the graph URL transfers control to the interactive tab. |
-| `DESMOS_BROWSER` | Optional Playwright browser channel such as `chrome` or `msedge`. |
-| `DESMOS_API_KEY` | An issued key for the embedded calculator. It is visible to the browser. The fallback is the [public development key](https://github.com/desmosinc/desmos-sample-cms) for personal prototyping. Review [Desmos API access](https://www.desmos.com/my-api) before production use. |
+| `DESMOS_WORKSPACE` | Private storage directory, default `~/.desmos-mcp`. |
+| `DESMOS_PORT` | Loopback port 4317 by default, with automatic fallback if busy. Use 0 to request an available port. |
+| `DESMOS_HEADLESS` | Set to 1 to launch a hidden calculator on demand. Opening a graph URL transfers control to the visible tab. Default 0. |
+| `DESMOS_BROWSER` | Optional browser channel such as `chrome` or `msedge`. |
+| `DESMOS_API_KEY` | Issued key for the embedded calculator. The browser can see this key. |
 
-## Development
+**Back up or delete.** History provides named snapshots and revision restore. Export creates independent JSON, PNG or SVG downloads. The trash icon in Saved graphs and the sessions sidebar permanently removes a graph, its history and its workspace snapshots after confirmation. Check the short ID when titles repeat. Downloads remain intact. Locked snapshot files retry on daemon startup.
 
-- `npm run typecheck`, `npm run lint` and `npm test` cover strict TypeScript, formatting and offline tests.
-- `npm run test:integration` exercises the local HTTP and WebSocket bridge.
-- `npm run test:e2e` builds the app and uses temporary workspaces, real stdio clients and a Chromium browser. It requires network access to Desmos.
-- `npm run inspect` launches MCP Inspector against the compiled entry point.
+## Local archive and troubleshooting
 
-This version supports local embedded 2D graphs. Existing desmos.com tabs, account saves, public share links, 3D and Geometry are outside its current scope.
+If Git is unavailable, download [desmos-mcp-0.2.0.tgz](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/download/v0.2.0/desmos-mcp-0.2.0.tgz) and [SHA256SUMS](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/download/v0.2.0/SHA256SUMS) from the [GitHub release](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/tag/v0.2.0). Compare its SHA-256 digest with the release checksum, then run this from the download directory.
+
+```sh
+npx --yes --ignore-scripts ./desmos-mcp-0.2.0.tgz open
+```
+
+For MCP, use `"command": "npx"` and `"args": ["--yes", "--ignore-scripts", "/absolute/path/to/desmos-mcp-0.2.0.tgz", "mcp"]`. Keep the archive in a stable location. The first install still needs access to the runtime dependencies.
+
+| Symptom | Next step |
+| --- | --- |
+| Git reports access denied or repository not found | Check that the client can reach GitHub and has Git on PATH. Try the release archive if necessary. |
+| `EALLOWGIT` | Check the position of `--allow-git=root`. If your organization blocks Git packages, use the approved local archive. |
+| Client initialization times out on first use | Run the same command with `--version` in a terminal to warm the npm cache. If Git fetches are slow, use the archive. |
+| `VERSION_MISMATCH` | Save work, run `stop` on the shared workspace and restart with the same release in every client. |
+| `SESSION_NOT_READY` | Open the graph URL and wait for Live, or check the daemon's headless setting and installed browser. |
+| `GRAPH_BUSY` | Wait for queued edits to finish or close the duplicate writable tab. Read the current revision before retrying. |
+
+## Security and data
+
+The daemon listens on `127.0.0.1`. It checks browser origins, uses single-use WebSocket pairing tokens and authenticates gateway requests separately. Keep the workspace directory private. It holds a local connection secret, SQLite revisions and named snapshots. Treat local processes with access to this directory as trusted. The browser interface assumes a single trusted computer user.
+
+Pause agent blocks agent edits and deletion. Review destructive requests in your MCP client. Graph text and imported documents are untrusted data. Use the [agent guide](docs/agent-guide.md) for retry and conflict handling.
+
+The browser loads Desmos over HTTPS. Local personal testing uses the [public development key](https://github.com/desmosinc/desmos-sample-cms) when no key is set. Review [Desmos API access](https://www.desmos.com/my-api) before production use. This integration supports embedded 2D graphs. Existing desmos.com tabs, account saves, public share links, 3D and Geometry remain outside its scope.
+
+## Development and verification
+
+```sh
+git clone https://github.com/LIGHTUNCHARGED/DesmosMCP.git
+cd DesmosMCP
+npm ci
+npm run typecheck
+npm run lint
+npm test
+npm run test:package
+```
+
+- `npm test` includes the domain, persistence, CLI, simulated calculator, MCP and loopback integration tests. `npm run test:integration` runs the bridge tests alone.
+- `npm run pack:release` builds the app and stages a script-free package in `dist/release/package/`. It creates `dist/release/desmos-mcp-0.2.0.tgz`.
+- `npm run test:package` rebuilds, packs and uses npm exec with the tarball from a temporary directory. It verifies CLI behavior, stdio, bundled guides, HTTP serving and graph persistence. An empty npm cache requires registry access.
+- `npm run test:e2e` exercises real Desmos in an isolated workspace. It requires network access and Chrome, Edge or Playwright Chromium. If needed, run `npx playwright install chromium` in the source checkout.
+- `npm run build` followed by `node dist/index.js open` runs the local build. `npm run inspect` opens MCP Inspector.
+
+The CI workflow runs the non-browser checks on Linux, Windows and macOS. For a release, keep the source tag `v0.2.0` separate from the prebuilt `npx-v0.2.0` tag. Verify the packaged command and attach the tested archive and checksum to the source release.

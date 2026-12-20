@@ -1,6 +1,7 @@
 {
   "name": "desmos-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "private": true,
   "description": "Local MCP gateway and interactive graph workspace for the Desmos Graphing Calculator",
   "type": "module",
   "main": "./dist/index.js",
@@ -8,7 +9,9 @@
     "desmos-mcp": "./dist/index.js"
   },
   "files": [
-    "dist",
+    "dist/*.js",
+    "dist/web",
+    "!dist/**/*.map",
     "docs/agent-guide.md",
     "docs/tool-reference.md"
   ],
@@ -24,15 +27,14 @@
     "test": "tsx --test tests/*.test.ts",
     "test:integration": "tsx --test tests/integration.test.ts",
     "test:e2e": "npm run build && tsx --test tests/e2e/*.test.ts",
-    "lint": "prettier --check src web tests",
-    "prepack": "npm run build"
+    "lint": "prettier --check src web tests scripts .github/workflows",
+    "prepack": "npm run build",
+    "pack:release": "npm run build && node scripts/pack-release.mjs",
+    "test:package": "npm run pack:release && node scripts/test-package.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.6.0",
-    "lucide-react": "1.94.0",
     "playwright-core": "1.66.1",
-    "react": "19.3.1",
-    "react-dom": "19.3.1",
     "ws": "8.23.4",
     "zod": "4.6.7"
   },
@@ -42,8 +44,11 @@
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "@types/ws": "8.18.2",
+    "lucide-react": "1.94.0",
     "playwright": "1.66.1",
     "prettier": "3.10.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "tsx": "4.23.16",
     "typescript": "7.1.2",
     "vite": "8.4.4"

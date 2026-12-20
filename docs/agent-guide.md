@@ -1,6 +1,8 @@
 # Desmos MCP agent guide
 
-Use this guide after connecting to the local `desmos` server. Read it through MCP at `desmos://documentation/agent-guide`. The [tool reference](tool-reference.md) lists every argument, alias and limit.
+Use this guide after connecting to the local `desmos` server. For installation, follow the [npx quick start](https://github.com/LIGHTUNCHARGED/DesmosMCP#run-with-npx). Read this guide through MCP at `desmos://documentation/agent-guide`. The [tool reference](tool-reference.md) lists arguments, aliases and limits.
+
+**Verify the connection.** The v0.2.0 package exposes 36 tools. Check the server version from initialization and call `list_graphs`. An empty result is valid. No graph edits are needed for setup. All clients sharing a workspace should use the same release.
 
 ## Choose the next call
 
@@ -127,6 +129,9 @@ Check `deleted: true`. If `cleanupPending` is true, snapshot file removal will r
 | Result | Next action |
 | --- | --- |
 | `REVISION_CONFLICT` | Read the graph again and reconcile manual changes. Do not retry deletion automatically. |
+| `VERSION_MISMATCH` | Coordinate with other clients, save work and stop the previous daemon. Start one matching release for this workspace. |
+| `GRAPH_BUSY` | Wait for queued requests to finish, check for another writable tab and read the graph again. Avoid parallel retries. |
+| `EVALUATION_TIMEOUT` or `BRIDGE_TIMEOUT` | Check the live calculator and last committed revision. Report a timeout if the result cannot be verified. |
 | `SESSION_NOT_READY` | Share the viewer URL or check that the running daemon has headless mode enabled. |
 | `EXPRESSION_ERROR` or `rolled_back` | Inspect `diagnostics` and `rejectedAnalysis`. Correct the faulty IDs before retrying. |
 | `EXECUTION_UNCERTAIN` | Inspect current state and recovered snapshots before deciding what happened. |

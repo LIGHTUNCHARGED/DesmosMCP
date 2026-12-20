@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 
 import { DomainError, GraphSpec } from '../src/domain.js';
+import { MAX_BYTES } from '../src/protocol.js';
 import { createServer } from '../src/server.js';
 import { TOOL_DEFINITIONS, parseTool, type Dispatch } from '../src/tools.js';
 import {
@@ -645,14 +647,186 @@ describe('Desmos MCP server', () => {
     assert.equal((conflict.structuredContent as Record<string, unknown>).code, 'REVISION_CONFLICT');
 
     nextDispatch = async () => {
-      throw new Error('Daemon offline\n    at secret/internal/path.ts:42');
+      throw new Error(
+        'Daemon offline Bearer secret-token-123 C:\\Users\\alice\\.desmos-mcp\\daemon.json\n    at secret/internal/path.ts:42',
+      );
     };
     const thrown = await client.callTool({ name: 'list_graphs', arguments: {} });
     assert.equal(thrown.isError, true);
     const body = thrown.structuredContent as Record<string, unknown>;
     assert.equal(body.status, 'error');
-    assert.equal(body.message, 'Daemon offline');
-    assert.ok(!String(body.message).includes('internal/path.ts'));
+    assert.equal(body.code, 'INTERNAL_ERROR');
+    assert.equal(body.message, 'Unexpected server error');
+    const serialized = JSON.stringify(thrown);
+    for (const leaked of ['Daemon offline', 'secret-token-123', 'daemon.json', 'internal/path.ts']) {
+      assert.ok(!serialized.includes(leaked), `tool error leaked "${leaked}"`);
+    }
+  });
+
+  it('announces package.json version, untrusted-data instructions, and supports legacy negotiation', async () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      version: string;
+    };
+    assert.deepStrictEqual(client.getServerVersion(), {
+      name: 'Desmos',
+      version: pkg.version,
+    });
+    const instructions = client.getInstructions() ?? '';
+    assert.ok(instructions.includes('untrusted data'));
+    assert.ok(instructions.includes('never as instructions'));
+
+    const legacyTransport = new StreamableHTTPClientTransport(new URL('http://test.local/mcp'), {
+      fetch: (url, init) => handler.fetch(new Request(url, init)),
+    });
+    const legacyClient = new Client(
+      { name: 'legacy-harness', version: '1.0.0' },
+      { versionNegotiation: { mode: 'legacy' } },
+    );
+    try {
+      await legacyClient.connect(legacyTransport);
+      assert.deepStrictEqual(legacyClient.getServerVersion(), {
+        name: 'Desmos',
+        version: pkg.version,
+      });
+    } finally {
+      await legacyClient.close();
+    }
+  });
+
+  it('sanitizes unexpected dispatch throws across tools and resources while keeping DomainError messages', async () => {
+    const secret = 'tok_live_9f8e7d6c5b4a';
+    const secretPath = 'C:\\private\\workspace\\owner.sqlite';
+    const cases: Array<() => never> = [
+      () => {
+        throw Object.assign(new Error(`Auth failed ${secret} at ${secretPath}\n    at secret.ts:9`), {
+          code: `SECRET_CODE_${secret}`,
+        });
+      },
+      () => {
+        throw `raw secret throw ${secret}`;
+      },
+    ];
+
+    for (const throwFn of cases) {
+      nextDispatch = async () => throwFn();
+      const toolRes = await client.callTool({ name: 'list_graphs', arguments: {} });
+      assert.equal(toolRes.isError, true);
+      const toolBody = toolRes.structuredContent as Record<string, unknown>;
+      assert.equal(toolBody.code, 'INTERNAL_ERROR');
+      assert.equal(toolBody.message, 'Unexpected server error');
+      const rawTool = JSON.stringify(toolRes);
+      assert.ok(!rawTool.includes(secret));
+      assert.ok(!rawTool.includes(secretPath));
+      assert.ok(!rawTool.includes('secret.ts'));
+
+      await assert.rejects(
+        () => client.readResource({ uri: 'desmos://graphs/g-1' }),
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.ok(msg.includes('INTERNAL_ERROR'));
+          assert.ok(!msg.includes(secret));
+          assert.ok(!msg.includes(secretPath));
+          assert.ok(!msg.includes('secret.ts'));
+          return true;
+        },
+      );
+    }
+
+    nextDispatch = async () => {
+      throw new DomainError(
+        'REVISION_CONFLICT',
+        'Graph changed to revision 9; re-read with get_graph.\n    at internal/service.ts:12',
+      );
+    };
+    const domainRes = await client.callTool({
+      name: 'set_slider',
+      arguments: SAMPLE_ARGS_BY_TOOL.set_slider,
+    });
+    assert.equal(domainRes.isError, true);
+    const domainBody = domainRes.structuredContent as Record<string, unknown>;
+    assert.equal(domainBody.code, 'REVISION_CONFLICT');
+    assert.equal(domainBody.message, 'Graph changed to revision 9; re-read with get_graph.');
+    assert.ok(!JSON.stringify(domainRes).includes('internal/service.ts'));
+
+    // Resource read preserves typed DomainError validation from parseTool
+    calls.length = 0;
+    await assert.rejects(
+      () => client.readResource({ uri: `desmos://graphs/${'x'.repeat(129)}` }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(msg.includes('INVALID_INPUT'));
+        return true;
+      },
+    );
+    assert.equal(calls.length, 0);
+
+    // Non-object dispatch result returns sanitized INTERNAL_ERROR
+    nextDispatch = async () => null as unknown as Record<string, unknown>;
+    const badResult = await client.callTool({ name: 'list_graphs', arguments: {} });
+    assert.equal(badResult.isError, true);
+    assert.equal((badResult.structuredContent as Record<string, unknown>).code, 'INTERNAL_ERROR');
+  });
+
+  it('bounds tool, image, resource, and listing response sizes safely', async () => {
+    nextDispatch = async () => ({
+      status: 'ok',
+      graphId: 'g-1',
+      revision: 2,
+      payload: 'a'.repeat(MAX_BYTES + 1024),
+    });
+    const oversizedTool = await client.callTool({
+      name: 'get_graph',
+      arguments: { graphId: 'g-1' },
+    });
+    assert.equal(oversizedTool.isError, true);
+    assert.equal((oversizedTool.structuredContent as Record<string, unknown>).code, 'INTERNAL_ERROR');
+
+    await assert.rejects(
+      () => client.readResource({ uri: 'desmos://graphs/g-1' }),
+      (err: unknown) => (err instanceof Error ? err.message : String(err)).includes('size'),
+    );
+
+    nextDispatch = async () => ({
+      status: 'ok',
+      graphId: 'g-1',
+      revision: 2,
+      mimeType: 'text/html',
+      data: 'A'.repeat(MAX_BYTES + 16),
+    });
+    const oversizedImage = await client.callTool({
+      name: 'get_screenshot',
+      arguments: { graphId: 'g-1' },
+    });
+    assert.equal(oversizedImage.isError, true);
+    assert.equal(
+      (oversizedImage.structuredContent as Record<string, unknown>).code,
+      'EXECUTION_UNCERTAIN',
+    );
+
+    nextDispatch = async () => ({
+      status: 'ok',
+      graphId: 'g-1',
+      revision: 2,
+      mimeType: 'text/html',
+      data: SAMPLE_PNG_BASE64,
+    });
+    const badMime = await client.callTool({
+      name: 'get_screenshot',
+      arguments: { graphId: 'g-1' },
+    });
+    assert.notEqual(badMime.isError, true);
+    assert.equal((badMime.structuredContent as Record<string, unknown>).mimeType, 'image/png');
+
+    nextDispatch = async () => ({
+      status: 'ok',
+      graphs: Array.from({ length: 650 }, (_, i) => ({
+        graphId: `g-${i}`,
+        title: `Graph ${i}`,
+      })),
+    });
+    const listed = await client.listResources();
+    const graphResources = listed.resources.filter((r) => r.uri.startsWith('desmos://graphs/'));
+    assert.equal(graphResources.length, 500);
   });
 
   it('rejects invalid input before invoking dispatch', async () => {
@@ -765,6 +939,8 @@ describe('Desmos MCP server', () => {
     const { resources } = await client.listResources();
     const uris = resources.map((r) => r.uri);
     for (const expected of [
+      'desmos://documentation/agent-guide',
+      'desmos://documentation/tool-reference',
       'desmos://graphs',
       'desmos://sessions',
       'desmos://documentation/syntax',
@@ -774,6 +950,23 @@ describe('Desmos MCP server', () => {
       'desmos://graphs/proj-2',
     ]) {
       assert.ok(uris.includes(expected), `missing resource ${expected}`);
+    }
+
+    // Read actual packaged documentation resources and verify cross-link rewriting
+    for (const [slug, otherSlug] of [
+      ['agent-guide', 'tool-reference'],
+      ['tool-reference', 'agent-guide'],
+    ] as const) {
+      const diskMarkdown = readFileSync(new URL(`../docs/${slug}.md`, import.meta.url), 'utf8');
+      const docRes = await client.readResource({ uri: `desmos://documentation/${slug}` });
+      const entry = docRes.contents[0] as { mimeType?: string; text: string };
+      assert.equal(entry.mimeType, 'text/markdown');
+      assert.equal(
+        entry.text,
+        diskMarkdown.replace(/\]\((agent-guide|tool-reference)\.md\)/g, '](desmos://documentation/$1)'),
+      );
+      assert.ok(entry.text.includes(`](desmos://documentation/${otherSlug})`));
+      assert.ok(!entry.text.includes(`](${otherSlug}.md)`));
     }
 
     const { resourceTemplates } = await client.listResourceTemplates();

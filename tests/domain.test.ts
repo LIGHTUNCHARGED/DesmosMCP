@@ -9,22 +9,31 @@ import {
   DomainBounds,
   DomainError,
   ErrorCode,
+  EvaluateLatex,
   ExportDocument,
   FolderExpression,
   GraphExpression,
   GraphSpec,
+  IdempotencyKey,
   LIMITS,
   MathExpression,
   Operation,
   OperationList,
   Settings,
   SliderBounds,
+  SnapshotId,
+  SnapshotLabel,
   TableExpression,
   TextExpression,
   Ticker,
   applyOperations,
+  canonicalJson,
+  formatZodIssues,
   isScalarSliderLatex,
   normalizeTickerMinStep,
+  validateBatchSize,
+  validateNativeState,
+  validateSpecSize,
 } from '../src/domain.js';
 
 function makeBaseSpec(overrides: Partial<GraphSpec> = {}): GraphSpec {
@@ -774,5 +783,183 @@ describe('applyOperations', () => {
       () => applyOperations(withTable, [{ op: 'set_color', expressionId: 'tbl', color: '#000000' }]),
       (err: unknown) => err instanceof DomainError && err.code === 'INVALID_INPUT',
     );
+  });
+});
+
+describe('guardrails and workload bounds', () => {
+  it('enforces spec size, spec node count, and batch size limits before mutation', () => {
+    const hugeExprs = Array.from({ length: 240 }, (_, i) => ({
+      id: `e_${i}`,
+      type: 'expression' as const,
+      latex: 'x'.repeat(9_500),
+    }));
+    const oversizedSpec = makeBaseSpec({ expressions: hugeExprs });
+    assert.ok(validateSpecSize(oversizedSpec)?.includes('size'));
+    assert.equal(GraphSpec.safeParse(oversizedSpec).success, false);
+
+    const manyCells = makeBaseSpec({
+      expressions: Array.from({ length: 12 }, (_, t) => ({
+        id: `t_${t}`,
+        type: 'table' as const,
+        columns: Array.from({ length: 9 }, (_, c) => ({
+          latex: `c_${c}`,
+          values: Array.from({ length: 1_000 }, () => '1'),
+        })),
+      })),
+    });
+    assert.ok(validateSpecSize(manyCells)?.includes('node'));
+    assert.equal(GraphSpec.safeParse(manyCells).success, false);
+
+    const oversizedOps: Operation[] = Array.from({ length: 10 }, (_, i) => ({
+      op: 'upsert_expression',
+      expression: {
+        id: `t_${i}`,
+        type: 'table',
+        columns: Array.from({ length: 10 }, (_, c) => ({
+          latex: `c_${c}`,
+          values: Array.from({ length: 1_000 }, () => '1'.repeat(50)),
+        })),
+      },
+    }));
+    assert.ok(validateBatchSize(oversizedOps)?.includes('size'));
+    assert.throws(
+      () => applyOperations(makeBaseSpec(), oversizedOps),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_INPUT',
+    );
+
+    const base = makeBaseSpec();
+    const pushesOverSpecCap: Operation[] = Array.from({ length: 120 }, (_, i) => ({
+      op: 'upsert_expression',
+      expression: { id: `big_${i}`, type: 'expression', latex: 'a'.repeat(9_500) },
+    }));
+    const pushesOverMore: Operation[] = Array.from({ length: 120 }, (_, i) => ({
+      op: 'upsert_expression',
+      expression: { id: `big2_${i}`, type: 'expression', latex: 'b'.repeat(9_500) },
+    }));
+    const mid = applyOperations(base, pushesOverSpecCap);
+    assert.throws(
+      () => applyOperations(mid, pushesOverMore),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_INPUT',
+    );
+  });
+
+  it('validates opaque nativeState without mutating fields or leaking data', () => {
+    const spec = makeBaseSpec();
+    const opaque = { version: 11, expressions: { list: [{ id: '1', customUndocumented: 'keep' }] } };
+    assert.equal(validateNativeState(opaque), null);
+    assert.equal(
+      ExportDocument.safeParse({ schemaVersion: '1.0', spec, nativeState: opaque }).success,
+      true,
+    );
+    assert.equal(opaque.expressions.list[0].customUndocumented, 'keep');
+
+    const withProto = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
+    const protoErr = validateNativeState(withProto);
+    assert.ok(protoErr && !protoErr.includes('polluted') && !protoErr.includes('__proto__'));
+    assert.equal(
+      ExportDocument.safeParse({ schemaVersion: '1.0', spec, nativeState: withProto }).success,
+      false,
+    );
+    const nestedProto = {
+      nested: JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>,
+    };
+    assert.equal(
+      ExportDocument.safeParse({ schemaVersion: '1.0', spec, nativeState: nestedProto }).success,
+      false,
+    );
+
+    assert.ok(validateNativeState(new Date())?.includes('plain object'));
+    assert.ok(validateNativeState({ secret_x: Number.NaN })?.includes('non-finite'));
+    assert.ok(validateNativeState({ secret_y: 1n })?.includes('non-JSON'));
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    assert.ok(validateNativeState(cyclic)?.includes('circular'));
+
+    // Iterative depth check survives depth well past normal recursion comfort.
+    let deep: Record<string, unknown> = { leaf: 'secret_leaf' };
+    for (let i = 0; i < 200; i += 1) {
+      deep = { child: deep };
+    }
+    const deepErr = validateNativeState(deep);
+    assert.ok(deepErr?.includes('depth'));
+    assert.ok(!deepErr?.includes('secret_leaf'));
+
+    // DAG expansion bomb is caught by node/byte limits without hanging.
+    let bomb: unknown[] = ['x'];
+    for (let i = 0; i < 25; i += 1) {
+      bomb = [bomb, bomb];
+    }
+    assert.ok(validateNativeState({ secret: bomb }) !== null);
+
+    const bigNative = { blob: 'z'.repeat(LIMITS.maxNativeStateBytes + 1) };
+    assert.ok(validateNativeState(bigNative)?.includes('size'));
+    assert.equal(
+      ExportDocument.safeParse({ schemaVersion: '1.0', spec, nativeState: bigNative }).success,
+      false,
+    );
+  });
+
+  it('validates shared key, snapshot, and latex primitives and canonicalJson', () => {
+    assert.equal(IdempotencyKey.safeParse('retry-1').success, true);
+    assert.equal(IdempotencyKey.safeParse('   ').success, false);
+    assert.equal(IdempotencyKey.safeParse('k\n1').success, false);
+    assert.equal(
+      IdempotencyKey.safeParse('k'.repeat(LIMITS.maxIdempotencyKeyLength + 1)).success,
+      false,
+    );
+
+    assert.equal(SnapshotId.safeParse('snap-1').success, true);
+    assert.equal(SnapshotId.safeParse('snap\u0000id').success, false);
+    assert.equal(SnapshotLabel.safeParse('checkpoint').success, true);
+    assert.equal(SnapshotLabel.safeParse('bad\nlabel').success, false);
+    assert.equal(EvaluateLatex.safeParse('1+1').success, true);
+    assert.equal(EvaluateLatex.safeParse('   ').success, false);
+    assert.equal(EvaluateLatex.safeParse('x'.repeat(LIMITS.maxEvaluateLatexLength + 1)).success, false);
+
+    assert.equal(
+      canonicalJson({ b: 2, a: 1, omitted: undefined, nested: { y: true, x: -0 } }),
+      canonicalJson({ nested: { x: 0, y: true }, a: 1, b: 2 }),
+    );
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    assert.throws(
+      () => canonicalJson(cyclic),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_INPUT',
+    );
+    assert.throws(
+      () => canonicalJson({ fn: () => 1 }),
+      (err: unknown) => err instanceof DomainError && err.code === 'INVALID_INPUT',
+    );
+  });
+
+  it('bounds and sanitizes Zod diagnostic messages without leaking keys', () => {
+    const parsed = ExportDocument.safeParse({
+      schemaVersion: '1.0',
+      spec: makeBaseSpec(),
+      super_secret_key: 'top_secret_val',
+      nativeState: { nested_secret: { deep_secret: 123 } },
+    });
+    assert.equal(parsed.success, false);
+    const formatted = formatZodIssues(parsed.error);
+    assert.ok(!formatted.includes('super_secret_key'));
+    assert.ok(!formatted.includes('top_secret_val'));
+    assert.ok(formatted.includes('Unrecognized field(s)'));
+    assert.ok(formatted.length <= LIMITS.maxDiagnosticLength);
+
+    const manyErrors = GraphSpec.safeParse({
+      ...makeBaseSpec(),
+      expressions: Array.from({ length: 30 }, (_, i) => ({
+        id: `e_${i}`,
+        type: 'expression',
+        latex: 'y=x',
+        [`secret_field_${i}`]: 'val',
+      })),
+    });
+    assert.equal(manyErrors.success, false);
+    const compact = formatZodIssues(manyErrors.error);
+    assert.ok(compact.length <= LIMITS.maxDiagnosticLength);
+    assert.ok(compact.includes('more'));
+    assert.ok(!compact.includes('secret_field_'));
   });
 });

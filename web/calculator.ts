@@ -118,6 +118,43 @@ function sanitizeListValue(raw: unknown): number[] | null {
   return out;
 }
 
+function mathFingerprint(expressions: DesmosExpressionState[]): string {
+  return JSON.stringify(
+    expressions
+      .filter((e) => {
+        const type = e.type ?? 'expression';
+        return type !== 'text' && type !== 'folder';
+      })
+      .map((e) => ({
+        id: e.id,
+        type: e.type ?? 'expression',
+        latex: e.latex,
+        columns: e.columns?.map((c) => ({ latex: c.latex, values: c.values })),
+        parametricDomain: e.parametricDomain,
+        polarDomain: e.polarDomain,
+      })),
+  );
+}
+
+function columnsMathEqual(
+  current: DesmosExpressionState['columns'],
+  target: DesmosExpressionState['columns'],
+): boolean {
+  if ((current?.length ?? 0) !== (target?.length ?? 0)) return false;
+  for (let i = 0; i < (target?.length ?? 0); i += 1) {
+    const a = current?.[i];
+    const b = target?.[i];
+    if (a?.latex !== b?.latex) return false;
+    const av = a?.values ?? [];
+    const bv = b?.values ?? [];
+    if (av.length !== bv.length) return false;
+    for (let j = 0; j < bv.length; j += 1) {
+      if (av[j] !== bv[j]) return false;
+    }
+  }
+  return true;
+}
+
 function warnDiagnostics(warnings: string[]): void {
   for (const warning of warnings) {
     console.warn(`[desmos-mcp:calculator] ${warning}`);
@@ -247,30 +284,35 @@ export async function createCalculator(
     versionBefore: number,
     expectedIds: string[],
     waitForAnyUpdate: boolean,
+    requireFresh = false,
     timeoutMs = ANALYSIS_TIMEOUT_MS,
   ): Promise<void> {
-    if (destroyed) return Promise.resolve();
+    if (destroyed) {
+      return Promise.reject(new CalculatorError('DESTROYED', 'Calculator instance has been destroyed.'));
+    }
+
+    const missingIds = (): string[] => {
+      if (expectedIds.length === 0) return [];
+      const map = calc.expressionAnalysis;
+      if (!map || typeof map !== 'object') return [...expectedIds];
+      return expectedIds.filter((id) => !Object.prototype.hasOwnProperty.call(map, id));
+    };
+
     if (expectedIds.length === 0 && !waitForAnyUpdate) {
       return Promise.resolve();
     }
+    if (!waitForAnyUpdate && !requireFresh && missingIds().length === 0) {
+      return Promise.resolve();
+    }
 
-    return new Promise<void>((resolve) => {
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
-      const allPresent = (): boolean => {
-        if (expectedIds.length === 0) return true;
-        const map = calc.expressionAnalysis;
-        if (!map || typeof map !== 'object') return false;
-        return expectedIds.every((id) => Object.prototype.hasOwnProperty.call(map, id));
-      };
-
-      const finish = () => {
-        if (settled) return;
-        settled = true;
+      const cleanup = () => {
         analysisListeners.delete(onUpdate);
-        pendingCancellers.delete(finish);
+        pendingCancellers.delete(cancelOnDestroy);
         if (timeoutTimer !== undefined) {
           clearTimeout(timeoutTimer);
           timeoutTimer = undefined;
@@ -279,39 +321,62 @@ export async function createCalculator(
           clearTimeout(settleTimer);
           settleTimer = undefined;
         }
+      };
+
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const cancelOnDestroy = () => {
+        finishReject(
+          new CalculatorError('DESTROYED', 'Calculator was destroyed while waiting for analysis.'),
+        );
       };
 
       const scheduleSettle = () => {
         if (settleTimer !== undefined) {
           clearTimeout(settleTimer);
         }
-        settleTimer = setTimeout(finish, ANALYSIS_SETTLE_MS);
+        settleTimer = setTimeout(finishResolve, ANALYSIS_SETTLE_MS);
       };
 
       const onUpdate = () => {
         if (settled) return;
-        if (analysisVersion > versionBefore && allPresent()) {
+        if (analysisVersion > versionBefore && missingIds().length === 0) {
           scheduleSettle();
         }
       };
 
       analysisListeners.add(onUpdate);
-      pendingCancellers.add(finish);
+      pendingCancellers.add(cancelOnDestroy);
 
       timeoutTimer = setTimeout(() => {
-        if (!settled && expectedIds.length > 0) {
-          const map = calc.expressionAnalysis;
-          const missing = expectedIds.filter(
-            (id) => !map || !Object.prototype.hasOwnProperty.call(map, id),
-          );
-          if (missing.length > 0) {
-            warnDiagnostics([
-              `Timed out after ${timeoutMs}ms waiting for expressionAnalysis on: ${missing.join(', ')}.`,
-            ]);
-          }
+        if (settled) return;
+        const missing = missingIds();
+        if (missing.length > 0) {
+          const msg = `Timed out after ${timeoutMs}ms waiting for expressionAnalysis on: ${missing.join(', ')}.`;
+          warnDiagnostics([msg]);
+          finishReject(new CalculatorError('EVALUATION_TIMEOUT', msg));
+          return;
         }
-        finish();
+        if (requireFresh && analysisVersion <= versionBefore) {
+          const target = expectedIds.length > 0 ? ` on: ${expectedIds.join(', ')}` : '';
+          const msg = `Timed out after ${timeoutMs}ms waiting for fresh expressionAnalysis${target}.`;
+          warnDiagnostics([msg]);
+          finishReject(new CalculatorError('EVALUATION_TIMEOUT', msg));
+          return;
+        }
+        finishResolve();
       }, timeoutMs);
 
       // Handle synchronous updates that happened before waitForAnalysis was entered.
@@ -394,6 +459,7 @@ export async function createCalculator(
         }
         if (listSettleTimer === undefined) {
           listSettleTimer = setTimeout(() => {
+            if (settled) return;
             if (!checkList()) {
               finishResolve(null);
             }
@@ -416,19 +482,27 @@ export async function createCalculator(
         );
       }, timeoutMs);
 
-      helper.observe(numProp, onNumeric);
-      helper.observe(listProp, onList);
-
-      // Handle engines/mocks that populate HelperExpression synchronously without firing observers.
-      if (typeof helper.numericValue === 'number' && Number.isFinite(helper.numericValue)) {
-        finishResolve(Object.is(helper.numericValue, -0) ? 0 : helper.numericValue);
-      } else if (Array.isArray(helper.listValue)) {
-        finishResolve(sanitizeListValue(helper.listValue));
+      try {
+        helper.observe(numProp, onNumeric);
+        if (!settled) {
+          helper.observe(listProp, onList);
+        }
+        // Handle engines/mocks that populate HelperExpression synchronously without firing observers.
+        if (!settled) {
+          if (typeof helper.numericValue === 'number' && Number.isFinite(helper.numericValue)) {
+            finishResolve(Object.is(helper.numericValue, -0) ? 0 : helper.numericValue);
+          } else if (Array.isArray(helper.listValue)) {
+            finishResolve(sanitizeListValue(helper.listValue));
+          }
+        }
+      } catch (err) {
+        finishReject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
   function stopTicker(clearError = true): void {
+    tickerSeq += 1;
     const running = activeTicker;
     activeTicker = null;
     if (running) {
@@ -559,6 +633,14 @@ export async function createCalculator(
   }
 
   async function validateAndStartTicker(ticker: Ticker): Promise<void> {
+    const genBefore = tickerSeq;
+    const assertNotSuperseded = () => {
+      assertAlive();
+      if (tickerSeq !== genBefore) {
+        throw new CalculatorError('INVALID_TICKER', 'Ticker start was superseded.');
+      }
+    };
+
     const parsed = parseSimpleAction(ticker.handlerLatex);
     const targetExpr = findScalarExpressionByTarget(readRawExpressions(), parsed.target);
 
@@ -572,6 +654,7 @@ export async function createCalculator(
         rawMs = literal;
       } else {
         const evaluated = await observeHelperOnce(trimmedStep, TICKER_INIT_TIMEOUT_MS);
+        assertNotSuperseded();
         if (typeof evaluated !== 'number' || !Number.isFinite(evaluated)) {
           throw new CalculatorError(
             'INVALID_TICKER',
@@ -591,6 +674,7 @@ export async function createCalculator(
 
     // Probe RHS via HelperExpression before committing to the new ticker session.
     const initialEval = await observeHelperOnce(parsed.rhsLatex, TICKER_INIT_TIMEOUT_MS);
+    assertNotSuperseded();
     if (typeof initialEval !== 'number' || !Number.isFinite(initialEval)) {
       throw new CalculatorError(
         'INVALID_TICKER',
@@ -598,10 +682,7 @@ export async function createCalculator(
       );
     }
 
-    assertAlive();
-
     stopTicker(true);
-    tickerSeq += 1;
     const token = tickerSeq;
     const observerName = `numericValue.mcpTicker${token}`;
     const helper = calc.HelperExpression({ latex: parsed.rhsLatex });
@@ -622,33 +703,53 @@ export async function createCalculator(
     };
 
     activeTicker = state;
-    helper.observe(observerName, () => {
-      if (destroyed || activeTicker?.token !== token) return;
-      state.observedSeq += 1;
-      for (const wake of Array.from(state.valueWaiters)) {
-        wake();
-      }
-      state.valueWaiters.clear();
-    });
+    try {
+      helper.observe(observerName, () => {
+        if (destroyed || activeTicker?.token !== token) return;
+        state.observedSeq += 1;
+        for (const wake of Array.from(state.valueWaiters)) {
+          wake();
+        }
+        state.valueWaiters.clear();
+      });
+    } catch (err) {
+      if (activeTicker?.token === token) stopTicker(false);
+      throw err;
+    }
 
     // If the engine hasn't populated numericValue on the persistent helper yet,
     // wait briefly for the initial observation to arrive.
-    if (typeof helper.numericValue !== 'number' || !Number.isFinite(helper.numericValue)) {
+    if (
+      Array.isArray(helper.listValue) ||
+      typeof helper.numericValue !== 'number' ||
+      !Number.isFinite(helper.numericValue)
+    ) {
       await waitForTickerValueUpdate(state, 0, TICKER_INIT_TIMEOUT_MS);
       if (destroyed) {
-        try {
-          helper.unobserve(observerName);
-        } catch {
-          // Ignore.
+        if (activeTicker?.token === token) stopTicker(false);
+        else {
+          try {
+            helper.unobserve(observerName);
+          } catch {
+            // Ignore.
+          }
         }
         throw new CalculatorError('DESTROYED', 'Calculator instance has been destroyed.');
       }
-      if (typeof helper.numericValue !== 'number' || !Number.isFinite(helper.numericValue)) {
+      if (activeTicker?.token !== token) {
         try {
           helper.unobserve(observerName);
         } catch {
           // Ignore.
         }
+        throw new CalculatorError('INVALID_TICKER', 'Ticker start was superseded.');
+      }
+      if (
+        Array.isArray(helper.listValue) ||
+        typeof helper.numericValue !== 'number' ||
+        !Number.isFinite(helper.numericValue)
+      ) {
+        stopTicker(false);
         throw new CalculatorError(
           'INVALID_TICKER',
           `Host-side ticker expression "${parsed.rhsLatex}" did not produce a finite scalar value.`,
@@ -656,6 +757,9 @@ export async function createCalculator(
       }
     }
 
+    if (activeTicker?.token !== token) {
+      throw new CalculatorError('INVALID_TICKER', 'Ticker start was superseded.');
+    }
     tickerConfig = { ...ticker, playing: true };
     tickerError = null;
     scheduleNextTick(state, intervalMs);
@@ -702,6 +806,8 @@ export async function createCalculator(
     graphMeta = extractGraphMeta(spec);
 
     const versionBefore = analysisVersion;
+    const prevDegreeMode = calc.settings?.degreeMode;
+    const prevMathKey = mathFingerprint(readRawExpressions());
     const expectedIds = spec.expressions
       .filter((e) => e.type === 'expression' || e.type === 'table')
       .map((e) => e.id);
@@ -770,11 +876,12 @@ export async function createCalculator(
     }
 
     const activeExpectedIds = expectedIds.filter((id) => !restoreDiagnostics.has(id));
-    await waitForAnalysis(
-      versionBefore,
-      activeExpectedIds,
-      usedNativeState || spec.settings.angleMode !== undefined,
-    );
+    const didMathChange =
+      !usedNativeState ||
+      calc.settings?.degreeMode !== prevDegreeMode ||
+      mathFingerprint(readRawExpressions()) !== prevMathKey;
+    const requireFresh = activeExpectedIds.length > 0 && didMathChange;
+    await waitForAnalysis(versionBefore, activeExpectedIds, requireFresh, requireFresh);
     assertAlive();
 
     tickerConfig = cloneTicker(spec.ticker);
@@ -782,6 +889,7 @@ export async function createCalculator(
       try {
         await validateAndStartTicker(tickerConfig);
       } catch (err) {
+        if (destroyed) throw err;
         const msg = err instanceof Error ? err.message : String(err);
         tickerConfig = { ...tickerConfig, playing: false };
         tickerError = msg;
@@ -817,6 +925,7 @@ export async function createCalculator(
     const toSet: DesmosExpressionState[] = [];
     const nextMappedById = new Map<string, DesmosExpressionState>();
     const changedAnalysisIds: string[] = [];
+    const changedMathIds: string[] = [];
 
     for (const expr of spec.expressions) {
       const existing = currentById.get(expr.id);
@@ -847,6 +956,7 @@ export async function createCalculator(
         toSet.push(mapped.value);
         if (expr.type === 'expression' || expr.type === 'table') {
           changedAnalysisIds.push(expr.id);
+          changedMathIds.push(expr.id);
         }
         continue;
       }
@@ -857,6 +967,7 @@ export async function createCalculator(
         toSet.push(mapped.value);
         if (expr.type === 'expression' || expr.type === 'table') {
           changedAnalysisIds.push(expr.id);
+          changedMathIds.push(expr.id);
         }
         continue;
       }
@@ -870,6 +981,15 @@ export async function createCalculator(
         toSet.push(patch);
         if (expr.type === 'expression' || expr.type === 'table') {
           changedAnalysisIds.push(expr.id);
+          if (
+            Object.prototype.hasOwnProperty.call(patch, 'latex') ||
+            Object.prototype.hasOwnProperty.call(patch, 'parametricDomain') ||
+            Object.prototype.hasOwnProperty.call(patch, 'polarDomain') ||
+            (Object.prototype.hasOwnProperty.call(patch, 'columns') &&
+              !columnsMathEqual(existing.columns, mapped.value.columns))
+          ) {
+            changedMathIds.push(expr.id);
+          }
         }
       }
     }
@@ -912,15 +1032,19 @@ export async function createCalculator(
 
     lastMappedById = nextMappedById;
 
-    const expectedAnalysisIds = degreeModeChanged
-      ? spec.expressions.filter((e) => e.type === 'expression' || e.type === 'table').map((e) => e.id)
-      : changedAnalysisIds;
+    const removedMathExpr = toRemoveIds.some((id) => {
+      const type = currentById.get(id)?.type ?? 'expression';
+      return type === 'expression' || type === 'table';
+    });
+    const allAnalysisIds = spec.expressions
+      .filter((e) => e.type === 'expression' || e.type === 'table')
+      .map((e) => e.id);
+    const expectedAnalysisIds =
+      degreeModeChanged || removedMathExpr ? allAnalysisIds : changedAnalysisIds;
+    const requireFresh =
+      degreeModeChanged || removedMathExpr ? allAnalysisIds.length > 0 : changedMathIds.length > 0;
 
-    await waitForAnalysis(
-      versionBefore,
-      expectedAnalysisIds,
-      degreeModeChanged || toRemoveIds.length > 0,
-    );
+    await waitForAnalysis(versionBefore, expectedAnalysisIds, requireFresh, requireFresh);
     assertAlive();
 
     const tickerOpRequested = operationsInclude(operations, 'configure_ticker');
@@ -937,6 +1061,7 @@ export async function createCalculator(
         try {
           await validateAndStartTicker(spec.ticker);
         } catch (err) {
+          if (destroyed || activeTicker !== null) throw err;
           if (restart && !tickerOpRequested) {
             haltTickerWithError(err instanceof Error ? err.message : String(err));
             return read();

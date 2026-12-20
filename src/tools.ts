@@ -5,34 +5,29 @@ import {
   Bounds,
   Color,
   DomainError,
+  EvaluateLatex,
   ExportDocument,
   ExpressionId,
   ExpressionPatch,
   GraphExpression,
   GraphSpec,
+  IdempotencyKey,
   LIMITS,
   Operation,
   Settings,
+  SnapshotId,
+  SnapshotLabel,
   Ticker,
+  formatZodIssues,
+  isPlainRecord,
+  validateBatchSize,
+  validateNativeState,
+  validateSpecSize,
 } from './domain.js';
 
 export type Dispatch = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 export type ValidationMode = 'strict' | 'draft';
-
-/**
- * Maximum LaTeX length accepted by transient evaluate_expression calls
- * (aligned with bridge protocol Command evaluate limit).
- */
-const MAX_EVALUATE_LATEX_LENGTH = 16_384;
-
-const IdempotencyKey = z
-  .string()
-  .min(1)
-  .max(200)
-  .refine((value) => value.trim().length > 0, {
-    message: 'idempotencyKey must not be whitespace-only',
-  });
 
 const ValidationModeSchema = z
   .enum(['strict', 'draft'])
@@ -43,34 +38,19 @@ const ValidationModeSchema = z
 
 const NonNegativeInt = z.int().nonnegative();
 
-const SnapshotLabel = z
-  .string()
-  .trim()
-  .min(1)
-  .max(LIMITS.maxTitleLength)
-  .describe('Human-readable label for the local snapshot (e.g. "before-damping").');
+const SnapshotLabelField = SnapshotLabel.describe(
+  'Human-readable label for the local snapshot (e.g. "before-damping").',
+);
 
-const SnapshotId = z
-  .string()
-  .min(1)
-  .max(200)
-  .refine((value) => value.trim().length > 0, {
-    message: 'snapshotId must not be whitespace-only',
-  })
-  .describe('Identifier returned by save_graph / save_snapshot or list_snapshots.');
+const SnapshotIdField = SnapshotId.describe(
+  'Identifier returned by save_graph / save_snapshot or list_snapshots.',
+);
 
-const EvaluateLatex = z
-  .string()
-  .min(1)
-  .max(MAX_EVALUATE_LATEX_LENGTH)
-  .refine((value) => value.trim().length > 0, {
-    message: 'latex must not be whitespace-only',
-  })
-  .describe(
-    'Desmos LaTeX expression to evaluate via an isolated HelperExpression ' +
-      '(arithmetic, derivatives, definite integrals, sums, stats, lists). ' +
-      'Does not modify the visible expression list.',
-  );
+const EvaluateLatexField = EvaluateLatex.describe(
+  'Desmos LaTeX expression to evaluate via an isolated HelperExpression ' +
+    '(arithmetic, derivatives, definite integrals, sums, stats, lists). ' +
+    'Does not modify the visible expression list.',
+);
 
 const NonEmptyExpressionPatch = ExpressionPatch.refine((patch) => Object.keys(patch).length > 0, {
   message: 'patch must include at least one field to update',
@@ -182,18 +162,72 @@ const TICKER_FIELD_ALIASES: AliasMap = {
   open: [],
 };
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function assertValid(error: string | null): void {
+  if (error !== null) {
+    throw new DomainError('INVALID_INPUT', error);
+  }
 }
 
-function valuesEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) {
+function jsonValuesEqual(
+  a: unknown,
+  b: unknown,
+  depth = 0,
+  seen = new WeakMap<object, Set<object>>(),
+): boolean {
+  if (a === b) {
     return true;
   }
-  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+  if (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b)) {
+    return true;
+  }
+  if (
+    depth > LIMITS.maxNativeStateDepth ||
+    typeof a !== 'object' ||
+    typeof b !== 'object' ||
+    a === null ||
+    b === null
+  ) {
     return false;
   }
-  return JSON.stringify(a) === JSON.stringify(b);
+  let paired = seen.get(a);
+  if (paired?.has(b)) {
+    return true;
+  }
+  if (!paired) {
+    paired = new Set<object>();
+    seen.set(a, paired);
+  }
+  paired.add(b);
+
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonValuesEqual(a[i], b[i], depth + 1, seen)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (!isPlainRecord(a) || !isPlainRecord(b)) {
+    return false;
+  }
+  const keysA = Object.keys(a).filter((k) => a[k] !== undefined);
+  const keysB = Object.keys(b).filter((k) => b[k] !== undefined);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || b[key] === undefined) {
+      return false;
+    }
+    if (!jsonValuesEqual(a[key], b[key], depth + 1, seen)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function applyAliases(
@@ -221,7 +255,7 @@ function applyAliases(
     if (presentKeys.length > 1) {
       const firstVal = out[presentKeys[0]];
       for (let i = 1; i < presentKeys.length; i += 1) {
-        if (!valuesEqual(firstVal, out[presentKeys[i]])) {
+        if (!jsonValuesEqual(firstVal, out[presentKeys[i]])) {
           throw new DomainError(
             'INVALID_INPUT',
             `${context}: conflicting values supplied for "${canonical}" (${presentKeys.join(', ')})`,
@@ -249,7 +283,7 @@ function normalizeCreateGraphArgs(raw: unknown): unknown {
   if (!isPlainRecord(raw)) {
     return raw;
   }
-  return applyAliases(
+  const out = applyAliases(
     raw,
     {
       spec: ['graph_spec', 'initial_spec', 'initialSpec'],
@@ -257,6 +291,13 @@ function normalizeCreateGraphArgs(raw: unknown): unknown {
     },
     'create_graph',
   );
+  if (isPlainRecord(out.spec)) {
+    assertValid(validateSpecSize(out.spec));
+  }
+  if (Array.isArray(out.expressions)) {
+    assertValid(validateSpecSize(out.expressions, 'GraphSpec'));
+  }
+  return out;
 }
 
 function normalizeEmptyArgs(raw: unknown): unknown {
@@ -301,7 +342,14 @@ function normalizeImportGraphArgs(raw: unknown): unknown {
   }
   const copy: Record<string, unknown> = { ...raw };
   if (isPlainRecord(copy.document)) {
-    copy.document = applyAliases(copy.document, EXPORT_DOCUMENT_ALIASES, 'import_graph.document');
+    const doc = applyAliases(copy.document, EXPORT_DOCUMENT_ALIASES, 'import_graph.document');
+    if (isPlainRecord(doc.spec)) {
+      assertValid(validateSpecSize(doc.spec));
+    }
+    if (doc.nativeState !== undefined && doc.nativeState !== null) {
+      assertValid(validateNativeState(doc.nativeState));
+    }
+    copy.document = doc;
   }
   return copy;
 }
@@ -311,6 +359,50 @@ function normalizeMutationArgs(raw: unknown): unknown {
     return raw;
   }
   return applyAliases(raw, MUTATION_ALIASES, 'mutation arguments');
+}
+
+function normalizeBatchMutateArgs(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) {
+    return raw;
+  }
+  const out = applyAliases(raw, MUTATION_ALIASES, 'batch_mutate');
+  if (Array.isArray(out.operations)) {
+    assertValid(validateBatchSize(out.operations));
+  }
+  return out;
+}
+
+function normalizeUpsertExpressionsArgs(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) {
+    return raw;
+  }
+  const out = applyAliases(raw, MUTATION_ALIASES, 'upsert_expressions');
+  if (Array.isArray(out.expressions)) {
+    assertValid(validateBatchSize(out.expressions, 'expressions'));
+  }
+  return out;
+}
+
+function normalizeAddExpressionArgs(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) {
+    return raw;
+  }
+  const out = applyAliases(raw, MUTATION_ALIASES, 'add_expression');
+  if (isPlainRecord(out.expression)) {
+    assertValid(validateSpecSize(out.expression, 'expression'));
+  }
+  return out;
+}
+
+function normalizeUpdateExpressionArgs(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) {
+    return raw;
+  }
+  const out = applyAliases(raw, EXPRESSION_ID_ALIASES, 'update_expression');
+  if (isPlainRecord(out.patch)) {
+    assertValid(validateSpecSize(out.patch, 'patch'));
+  }
+  return out;
 }
 
 function normalizeSnapshotMutationArgs(raw: unknown): unknown {
@@ -469,7 +561,7 @@ const EvaluateExpressionSchema = normalizeWithFallback(
   z
     .object({
       graphId: GraphIdField,
-      latex: EvaluateLatex,
+      latex: EvaluateLatexField,
     })
     .strict(),
 );
@@ -483,6 +575,7 @@ const GetScreenshotSchema = normalizeWithFallback(
       height: z.int().min(1).max(4096).optional().describe('Image height in CSS pixels (1-4096).'),
       targetPixelRatio: z
         .number()
+        .finite()
         .min(0.25)
         .max(4)
         .optional()
@@ -491,7 +584,15 @@ const GetScreenshotSchema = normalizeWithFallback(
         'Optional temporary math bounds { left, right, bottom, top } for capture without changing the live viewport.',
       ),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (o) =>
+        (o.width ?? 1000) * (o.height ?? 800) * (o.targetPixelRatio ?? 1) ** 2 <=
+        LIMITS.maxScreenshotPixels,
+      {
+        message: 'Screenshot exceeds 16 megapixels',
+      },
+    ),
 );
 
 const SaveGraphSchema = normalizeWithFallback(
@@ -499,7 +600,7 @@ const SaveGraphSchema = normalizeWithFallback(
   z
     .object({
       graphId: GraphIdField,
-      label: SnapshotLabel,
+      label: SnapshotLabelField,
     })
     .strict(),
 );
@@ -554,13 +655,13 @@ const LoadGraphSchema = normalizeWithFallback(
   z
     .object({
       ...MutationFields,
-      snapshotId: SnapshotId,
+      snapshotId: SnapshotIdField,
     })
     .strict(),
 );
 
 const BatchMutateSchema = normalizeWithFallback(
-  normalizeMutationArgs,
+  normalizeBatchMutateArgs,
   z
     .object({
       ...MutationFields,
@@ -579,15 +680,17 @@ const BatchMutateSchema = normalizeWithFallback(
 );
 
 const UpsertExpressionsSchema = normalizeWithFallback(
-  normalizeMutationArgs,
+  normalizeUpsertExpressionsArgs,
   z
     .object({
       ...MutationFields,
       expressions: z
         .array(GraphExpression)
         .min(1)
-        .max(LIMITS.maxExpressions)
-        .describe('One or more expressions, tables, text notes, or folders to insert or replace by id.'),
+        .max(LIMITS.maxOperationsPerBatch)
+        .describe(
+          'One or more expressions, tables, text notes, or folders to insert or replace by id (1-200).',
+        ),
     })
     .strict(),
 );
@@ -600,14 +703,16 @@ const DeleteExpressionsSchema = normalizeWithFallback(
       expressionIds: z
         .array(ExpressionId)
         .min(1)
-        .max(LIMITS.maxExpressions)
-        .describe('Expression, table, text, or folder IDs to remove (alias: expression_ids, ids).'),
+        .max(LIMITS.maxOperationsPerBatch)
+        .describe(
+          'Expression, table, text, or folder IDs to remove (1-200; aliases: expression_ids, ids).',
+        ),
     })
     .strict(),
 );
 
 const AddExpressionSchema = normalizeWithFallback(
-  normalizeMutationArgs,
+  normalizeAddExpressionArgs,
   z
     .object({
       ...MutationFields,
@@ -619,7 +724,7 @@ const AddExpressionSchema = normalizeWithFallback(
 );
 
 const UpdateExpressionSchema = normalizeWithFallback(
-  normalizeExpressionMutationArgs,
+  normalizeUpdateExpressionArgs,
   z
     .object({
       ...MutationFields,
@@ -1243,15 +1348,6 @@ export const TOOL_BY_NAME: ReadonlyMap<string, ToolDefinition> = new Map(
   TOOL_DEFINITIONS.map((tool) => [tool.name, tool]),
 );
 
-function formatIssues(error: z.ZodError): string {
-  return error.issues
-    .map((issue) => {
-      const path = issue.path.length > 0 ? `${issue.path.join('.')}: ` : '';
-      return `${path}${issue.message}`;
-    })
-    .join('; ');
-}
-
 /**
  * Validate and normalize tool arguments for the daemon or gateway.
  * Preserves canonical camelCase keys, accepts documented snake_case and
@@ -1271,14 +1367,13 @@ export function parseTool(name: string, args: unknown): Record<string, unknown> 
     if (err instanceof DomainError) {
       throw err;
     }
-    const message = err instanceof Error ? err.message : String(err);
-    throw new DomainError('INVALID_INPUT', `Invalid arguments for "${name}": ${message}`);
+    throw new DomainError('INVALID_INPUT', `Invalid arguments for "${name}"`);
   }
 
   if (!result.success) {
     throw new DomainError(
       'INVALID_INPUT',
-      `Invalid arguments for "${name}": ${formatIssues(result.error)}`,
+      `Invalid arguments for "${name}": ${formatZodIssues(result.error)}`,
     );
   }
 

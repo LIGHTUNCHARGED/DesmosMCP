@@ -1,6 +1,6 @@
 # Desmos MCP Tool Reference
 
-Use this reference for tool arguments, resources, prompts, aliases and errors. For a worked example, start with the [agent guide](agent-guide.md).
+Desmos MCP v0.2.0 provides 36 tool names, including six aliases. Use the [npx quick start](https://github.com/LIGHTUNCHARGED/DesmosMCP#run-with-npx) to connect over stdio. For a worked example, start with the [agent guide](agent-guide.md).
 
 ## Conventions
 
@@ -26,6 +26,10 @@ Use this reference for tool arguments, resources, prompts, aliases and errors. F
 - **Resource limits (from `src/domain.ts`, `src/protocol.ts`, `src/service.ts`, and `web/helpers.ts`):**
   - Up to `200` operations per `batch_mutate` / `apply_operations`
   - Up to `500` expressions per graph
+  - GraphSpec up to 2 MiB, operations up to 4 MiB per batch and opaque native state up to 4 MiB. Request and bridge message limits also apply.
+  - Up to 32 queued requests per graph. Prefer a single batch over many concurrent edits.
+  - Up to 32 bridge clients and six on-demand headless calculators per daemon. A graph supports one writable calculator at a time.
+  - Named snapshot files up to 16 MiB. Store graph IDs and snapshot IDs separately.
   - Up to `10,000` characters per expression LaTeX
   - `evaluate_expression`: 16,384 characters
   - Host-side ticker: **single scalar assignment only** (e.g. `t_{0}\to t_{0}+0.1`), handler max `256` chars, `minStepLatex` floor `16 ms` (smaller non-negative numeric literals clamp to `16` in `applyOperations`), browser max `60,000 ms`; stops after `10,000` steps or `10` minutes
@@ -248,4 +252,6 @@ Response:
 
 Never blindly retry `EXECUTION_UNCERTAIN`: call `get_graph` to inspect actual state first. For `REVISION_CONFLICT`, re-read `get_graph` and reconcile before retrying.
 
-Human UI-only controls (`pause_access`, `export_image` SVG/PNG browser download) are intentionally not exposed as MCP agent tools.
+On `VERSION_MISMATCH`, save active work and restart the workspace using the same release for all clients. On `GRAPH_BUSY`, wait for queued work or close an extra writable tab before requesting more work. Avoid retry loops.
+
+The human interface provides `pause_access` and `export_image` (SVG/PNG downloads). Agents cannot use MCP to unpause their own access.
