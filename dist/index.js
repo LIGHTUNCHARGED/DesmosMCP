@@ -1,0 +1,181 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { MIN_NODE_MAJOR, VersionMismatchError, WorkspaceAuthError, WorkspaceBusyError, connect, daemon, ensureDaemon, isConnectionRefused, loadConfig, packageVersion, probeWorkspace, validateNodeVersion, } from './workspace.js';
+const VALID_COMMANDS = new Set(['mcp', 'start', 'open', 'status', 'stop', 'daemon']);
+const USAGE = 'Usage: desmos-mcp [mcp | start | open | status | stop | daemon] [--version | --help]';
+function formatHelp(version) {
+    return [
+        `desmos-mcp v${version}`,
+        'Local MCP gateway and interactive graph workspace for the Desmos Graphing Calculator.',
+        `Requires Node.js >=${MIN_NODE_MAJOR}.0.0.`,
+        '',
+        'Usage:',
+        '  desmos-mcp [command]',
+        '  desmos-mcp --help | -h',
+        '  desmos-mcp --version | -v',
+        '',
+        'Commands:',
+        '  mcp      Serve an MCP client over stdio (default)',
+        '  start    Start or reuse the local workspace daemon and print its URL',
+        '  open     Start or reuse the daemon and open it in a browser',
+        '  status   Show workspace status (URL, PID, headless mode)',
+        '  stop     Stop the workspace daemon (saved graphs stay on disk)',
+        '  daemon   Run the workspace daemon in the foreground with logs on stderr',
+        '',
+        'Environment:',
+        '  DESMOS_WORKSPACE  Workspace directory (default: ~/.desmos-mcp)',
+        '  DESMOS_PORT       Loopback port 0-65535 (default: 4317, auto-fallback if unset)',
+        '  DESMOS_HEADLESS   Set to 1 to enable headless calculators (default: 0)',
+        '  DESMOS_BROWSER    Optional Playwright channel (e.g. chrome, msedge)',
+        '  DESMOS_API_KEY    Desmos API key for embedded calculators',
+    ].join('\n');
+}
+function errorResult(code, message) {
+    return { status: 'error', code, message };
+}
+function errorMessage(err) {
+    return err instanceof Error ? err.message : String(err);
+}
+async function resolveReadyEndpoint(config, clientVersion) {
+    const probe = await probeWorkspace(config, clientVersion);
+    if (probe.state === 'ok') {
+        if (!probe.compatible) {
+            return {
+                error: errorResult('VERSION_MISMATCH', new VersionMismatchError(probe.daemonVersion, clientVersion).message),
+            };
+        }
+        return { endpoint: probe.endpoint };
+    }
+    if (probe.state === 'busy') {
+        return { error: errorResult('GRAPH_BUSY', new WorkspaceBusyError(probe.endpoint.origin).message) };
+    }
+    try {
+        return { endpoint: (await ensureDaemon()).endpoint };
+    }
+    catch (err) {
+        if (err instanceof VersionMismatchError)
+            return { error: errorResult(err.code, err.message) };
+        if (err instanceof WorkspaceBusyError)
+            return { error: errorResult(err.code, err.message) };
+        return { error: errorResult('SESSION_NOT_READY', errorMessage(err)) };
+    }
+}
+async function dispatchOverDaemon(config, clientVersion, name, args) {
+    const ready = await resolveReadyEndpoint(config, clientVersion);
+    if ('error' in ready)
+        return ready.error;
+    try {
+        return await connect(ready.endpoint)(name, args);
+    }
+    catch (err) {
+        if (err instanceof WorkspaceAuthError || isConnectionRefused(err)) {
+            let restarted;
+            try {
+                restarted = (await ensureDaemon()).endpoint;
+            }
+            catch (startErr) {
+                if (startErr instanceof VersionMismatchError)
+                    return errorResult(startErr.code, startErr.message);
+                if (startErr instanceof WorkspaceBusyError)
+                    return errorResult(startErr.code, startErr.message);
+                return errorResult('SESSION_NOT_READY', errorMessage(startErr));
+            }
+            try {
+                return await connect(restarted)(name, args);
+            }
+            catch (retryErr) {
+                if (retryErr instanceof WorkspaceAuthError) {
+                    return errorResult(retryErr.code, 'Workspace authorization failed. Restart and retry.');
+                }
+                return errorResult('EXECUTION_UNCERTAIN', 'Lost contact with the workspace. Read the graph before retrying.');
+            }
+        }
+        return errorResult('EXECUTION_UNCERTAIN', 'Lost contact with the workspace. Read the graph before retrying.');
+    }
+}
+function openBrowser(origin) {
+    const [exe, ...args] = process.platform === 'win32'
+        ? ['rundll32.exe', 'url.dll,FileProtocolHandler']
+        : process.platform === 'darwin'
+            ? ['open']
+            : ['xdg-open'];
+    const browser = spawn(exe, [...args, origin], {
+        stdio: 'ignore',
+        detached: true,
+        windowsHide: true,
+    });
+    browser.once('error', (err) => {
+        console.error(`Could not open browser automatically (${err.message}). Open ${origin} manually.`);
+    });
+    browser.unref();
+}
+async function main(argv) {
+    if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) {
+        console.log(packageVersion());
+        return;
+    }
+    if ((argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) ||
+        (argv.length === 2 && VALID_COMMANDS.has(argv[0]) && (argv[1] === '--help' || argv[1] === '-h'))) {
+        console.log(formatHelp(packageVersion()));
+        return;
+    }
+    const command = argv[0] ?? 'mcp';
+    if (argv.length > 1 || !VALID_COMMANDS.has(command)) {
+        console.error(USAGE);
+        process.exitCode = 1;
+        return;
+    }
+    validateNodeVersion();
+    const config = loadConfig();
+    const clientVersion = packageVersion();
+    if (command === 'daemon') {
+        await daemon();
+        return;
+    }
+    if (command === 'stop' || command === 'status') {
+        const probe = await probeWorkspace(config, clientVersion);
+        if (probe.state === 'busy') {
+            console.error(new WorkspaceBusyError(probe.endpoint.origin).message);
+            process.exitCode = 1;
+            return;
+        }
+        if (probe.state !== 'ok') {
+            console.log('Workspace stopped');
+            return;
+        }
+        if (command === 'status') {
+            if (!probe.compatible) {
+                console.error(new VersionMismatchError(probe.daemonVersion, clientVersion).message);
+                console.log(JSON.stringify({
+                    ...probe.status,
+                    version: probe.daemonVersion ?? null,
+                    clientVersion,
+                    compatible: false,
+                }));
+                return;
+            }
+            console.log(JSON.stringify(probe.status));
+            return;
+        }
+        console.log(JSON.stringify(await connect(probe.endpoint)('stop', {})));
+        return;
+    }
+    const { endpoint, status } = await ensureDaemon();
+    if (status.demo) {
+        console.error('Desmos MCP is using the development key for personal testing. Configure DESMOS_API_KEY before starting the daemon for other use.');
+    }
+    if (command === 'mcp') {
+        const { serveStdio } = await import('@modelcontextprotocol/server/stdio');
+        const { createServer } = await import('./server.js');
+        await serveStdio(() => createServer((name, args) => dispatchOverDaemon(config, clientVersion, name, args)));
+        return;
+    }
+    console.log(endpoint.origin);
+    if (command === 'open')
+        openBrowser(endpoint.origin);
+}
+main(process.argv.slice(2)).catch((err) => {
+    console.error(errorMessage(err));
+    process.exitCode = 1;
+});
+//# sourceMappingURL=index.js.map
