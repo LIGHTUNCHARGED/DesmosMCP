@@ -312,18 +312,49 @@ export function ensureWorkspaceDirectory(dir: string): void {
   accessSync(dir, constants.R_OK | constants.W_OK);
 }
 
+function assertRegularFileStat(
+  stat: { isSymbolicLink(): boolean; isFile(): boolean },
+  filePath: string,
+): void {
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to use symbolic link "${filePath}".`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Refusing to use non-regular file "${filePath}".`);
+  }
+}
+
 function ensureSafeRegularFile(filePath: string, mode: number): void {
+  try {
+    assertRegularFileStat(lstatSync(filePath), filePath);
+    return;
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === 'ELOOP') throw new Error(`Refusing to use symbolic link "${filePath}".`);
+    if (code !== 'ENOENT') throw err;
+  }
+
   let fd: number | undefined;
   try {
     fd = openSync(filePath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | O_NOFOLLOW, mode);
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile()) {
+      throw new Error(`Refusing to use non-regular file "${filePath}".`);
+    }
+    const current = lstatSync(filePath, { bigint: true });
+    assertRegularFileStat(current, filePath);
+    if (
+      opened.ino !== 0n &&
+      current.ino !== 0n &&
+      (current.dev !== opened.dev || current.ino !== opened.ino)
+    ) {
+      throw new Error(`Refusing to use replaced file "${filePath}".`);
+    }
   } catch (err) {
     const code = errorCode(err);
     if (code === 'ELOOP') throw new Error(`Refusing to use symbolic link "${filePath}".`);
     if (code !== 'EEXIST') throw err;
-    const stat = lstatSync(filePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new Error(`Refusing to use non-regular file "${filePath}".`);
-    }
+    assertRegularFileStat(lstatSync(filePath), filePath);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

@@ -2,7 +2,7 @@
 
 Use this guide after connecting to the local `desmos` server. For installation, follow the [npx quick start](https://github.com/LIGHTUNCHARGED/DesmosMCP#run-with-npx). Read this guide through MCP at `desmos://documentation/agent-guide`. The [tool reference](tool-reference.md) lists arguments, aliases and limits.
 
-**Verify the connection.** The v0.2.0 package exposes 36 tools. Check the server version from initialization and call `list_graphs`. An empty result is valid. No graph edits are needed for setup. All clients sharing a workspace should use the same release.
+**Verify the connection.** The v0.2.1 package exposes 36 tools. Check the server version from initialization and call `list_graphs`. An empty result is valid. No graph edits are needed for setup. All clients sharing a workspace should use the same release.
 
 ## Choose the next call
 

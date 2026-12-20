@@ -1,6 +1,6 @@
 # Desmos MCP Tool Reference
 
-Desmos MCP v0.2.0 provides 36 tool names, including six aliases. Use the [npx quick start](https://github.com/LIGHTUNCHARGED/DesmosMCP#run-with-npx) to connect over stdio. For a worked example, start with the [agent guide](agent-guide.md).
+Desmos MCP v0.2.1 provides 36 tool names, including six aliases. Use the [npx quick start](https://github.com/LIGHTUNCHARGED/DesmosMCP#run-with-npx) to connect over stdio. For a worked example, start with the [agent guide](agent-guide.md).
 
 ## Conventions
 

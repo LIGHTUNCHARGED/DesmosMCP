@@ -7,16 +7,16 @@ Create a 2D graph from an AI client, change a slider in the browser, then ask th
 ## Run with npx
 
 ```sh
-npx --yes --allow-git=root --ignore-scripts "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0" open
+npx --yes --allow-git=root --ignore-scripts "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.1" open
 ```
 
-This opens the workspace in your browser. Pick a preset or start a blank graph. The compiled server, web app and guides come from the **v0.2.0 release**. You can skip cloning, building and global installation.
+This opens the workspace in your browser. Pick a preset or start a blank graph. The compiled server, web app and guides come from the **v0.2.1 release**. You can skip cloning, building and global installation.
 
 You need **Node.js 24 or newer**, npm with `npx`, and access to GitHub and the npm registry. Have Git installed for the GitHub package specifier. No GitHub or npm login is required. The first launch downloads the package and its runtime dependencies. The calculator loads the [Desmos API](https://www.desmos.com/api/v1.12/docs/index.html) over the network.
 
 The [npm Git setting](https://docs.npmjs.com/cli/v12/using-npm/config/#allow-git) applies only to this command. The release has no install scripts. The Git URL selects this repository explicitly. This distribution uses a prebuilt GitHub tag. Do not substitute an unverified npm package with a similar name.
 
-To check the installed version without starting a workspace, replace `open` with `--version`. The expected output is `0.2.0`.
+To check the installed version without starting a workspace, replace `open` with `--version`. The expected output is `0.2.1`.
 
 ## Connect an MCP client
 
@@ -31,7 +31,7 @@ For an AI agent to call the tools, configure a **stdio** server. You can do this
         "--yes",
         "--allow-git=root",
         "--ignore-scripts",
-        "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0",
+        "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.1",
         "mcp"
       ],
       "env": { "DESMOS_HEADLESS": "1" }
@@ -57,7 +57,7 @@ The expected range is about **40.77 m** without air resistance. Change a slider 
 Copy this into a coding agent that can edit the target client’s settings.
 
 ```text
-Install Desmos MCP v0.2.0 for the MCP client I am using. Complete and
+Install Desmos MCP v0.2.1 for the MCP client I am using. Complete and
 verify the setup while preserving other servers, settings and saved graphs.
 
 1. Identify the client and operating system. If the target client is unclear,
@@ -66,22 +66,22 @@ verify the setup while preserving other servers, settings and saved graphs.
    client's actual environment.
 
 2. Check that Git can read the release with
-   git ls-remote --exit-code https://github.com/LIGHTUNCHARGED/DesmosMCP.git refs/tags/npx-v0.2.0
+   git ls-remote --exit-code https://github.com/LIGHTUNCHARGED/DesmosMCP.git refs/tags/npx-v0.2.1
    This is a public repository. Do not request a token, put credentials
    in a URL, or change global Git or npm security settings.
    If Git access is unavailable, use the local release archive from the
    README if already downloaded. Do not install an unverified namesake.
 
 3. Verify the distribution with
-   npx --yes --allow-git=root --ignore-scripts "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0" --version
-   Expect 0.2.0. This check should not start a daemon. Keep the flags
+   npx --yes --allow-git=root --ignore-scripts "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.1" --version
+   Expect 0.2.1. This check should not start a daemon. Keep the flags
    before the package spec. No source checkout or build is needed.
 
 4. Configure one local stdio server named desmos. Use the client's supported
    editor or CLI, or back up its config before merging these settings.
    command = npx
    args = ["--yes", "--allow-git=root", "--ignore-scripts",
-           "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.0", "mcp"]
+           "github:LIGHTUNCHARGED/DesmosMCP#npx-v0.2.1", "mcp"]
    Set DESMOS_HEADLESS=1 if Chrome, Edge or Playwright Chromium is available
    and I want autonomous use. Otherwise use browser-only mode. Preserve
    DESMOS_WORKSPACE and existing API keys. Keep keys out of the transcript.
@@ -132,13 +132,13 @@ Use the same `DESMOS_WORKSPACE` for all clients that should share graphs. Each c
 
 ## Local archive and troubleshooting
 
-If Git is unavailable, download [desmos-mcp-0.2.0.tgz](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/download/v0.2.0/desmos-mcp-0.2.0.tgz) and [SHA256SUMS](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/download/v0.2.0/SHA256SUMS) from the [GitHub release](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/tag/v0.2.0). Compare its SHA-256 digest with the release checksum, then run this from the download directory.
+If Git is unavailable, download [desmos-mcp-0.2.1.tgz](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/download/v0.2.1/desmos-mcp-0.2.1.tgz) and [SHA256SUMS](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/download/v0.2.1/SHA256SUMS) from the [GitHub release](https://github.com/LIGHTUNCHARGED/DesmosMCP/releases/tag/v0.2.1). Compare its SHA-256 digest with the release checksum, then run this from the download directory.
 
 ```sh
-npx --yes --ignore-scripts ./desmos-mcp-0.2.0.tgz open
+npx --yes --ignore-scripts ./desmos-mcp-0.2.1.tgz open
 ```
 
-For MCP, use `"command": "npx"` and `"args": ["--yes", "--ignore-scripts", "/absolute/path/to/desmos-mcp-0.2.0.tgz", "mcp"]`. Keep the archive in a stable location. The first install still needs access to the runtime dependencies.
+For MCP, use `"command": "npx"` and `"args": ["--yes", "--ignore-scripts", "/absolute/path/to/desmos-mcp-0.2.1.tgz", "mcp"]`. Keep the archive in a stable location. The first install still needs access to the runtime dependencies.
 
 | Symptom | Next step |
 | --- | --- |
@@ -170,9 +170,9 @@ npm run test:package
 ```
 
 - `npm test` includes the domain, persistence, CLI, simulated calculator, MCP and loopback integration tests. `npm run test:integration` runs the bridge tests alone.
-- `npm run pack:release` builds the app and stages a script-free package in `dist/release/package/`. It creates `dist/release/desmos-mcp-0.2.0.tgz`.
+- `npm run pack:release` builds the app and stages a script-free package in `dist/release/package/`. It creates `dist/release/desmos-mcp-0.2.1.tgz`.
 - `npm run test:package` rebuilds, packs and uses npm exec with the tarball from a temporary directory. It verifies CLI behavior, stdio, bundled guides, HTTP serving and graph persistence. An empty npm cache requires registry access.
 - `npm run test:e2e` exercises real Desmos in an isolated workspace. It requires network access and Chrome, Edge or Playwright Chromium. If needed, run `npx playwright install chromium` in the source checkout.
 - `npm run build` followed by `node dist/index.js open` runs the local build. `npm run inspect` opens MCP Inspector.
 
-The CI workflow runs the non-browser checks on Linux, Windows and macOS. For a release, keep the source tag `v0.2.0` separate from the prebuilt `npx-v0.2.0` tag. Verify the packaged command and attach the tested archive and checksum to the source release.
+The CI workflow runs the non-browser checks on Linux, Windows and macOS. For a release, keep the source tag `v0.2.1` separate from the prebuilt `npx-v0.2.1` tag. Verify the packaged command and attach the tested archive and checksum to the source release.

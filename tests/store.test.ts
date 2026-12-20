@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -141,6 +142,30 @@ describe('Store defensive persistence', () => {
       t.diagnostic('Directory symlink/junction creation not permitted in this environment');
     }
 
+    const graphsAsDanglingLink = makeTempDir();
+    const missingGraphsDir = join(outsideDir, 'missing-graphs');
+    if (tryDirLink(missingGraphsDir, join(graphsAsDanglingLink, 'graphs'))) {
+      assert.throws(() => new Store(graphsAsDanglingLink), { code: 'PERSISTENCE_ERROR' });
+      assert.equal(existsSync(join(graphsAsDanglingLink, 'graphs.sqlite')), false);
+      assert.equal(existsSync(missingGraphsDir), false);
+    } else {
+      t.diagnostic('Directory symlink/junction creation not permitted in this environment');
+    }
+
+    const dbAsDirLink = makeTempDir();
+    const dbLinkTargetDir = makeTempDir();
+    if (tryDirLink(dbLinkTargetDir, join(dbAsDirLink, 'graphs.sqlite'))) {
+      assert.throws(() => new Store(dbAsDirLink), { code: 'PERSISTENCE_ERROR' });
+      assert.deepEqual(readdirSync(dbLinkTargetDir), []);
+    }
+
+    const dbAsDanglingDirLink = makeTempDir();
+    const missingDbDir = join(outsideDir, 'missing-db-dir');
+    if (tryDirLink(missingDbDir, join(dbAsDanglingDirLink, 'graphs.sqlite'))) {
+      assert.throws(() => new Store(dbAsDanglingDirLink), { code: 'PERSISTENCE_ERROR' });
+      assert.equal(existsSync(missingDbDir), false);
+    }
+
     const dbAsLink = makeTempDir();
     const realDbPath = join(outsideDir, 'real.sqlite');
     const realDb = new DatabaseSync(realDbPath);
@@ -152,8 +177,12 @@ describe('Store defensive persistence', () => {
     }
 
     const dbAsDangling = makeTempDir();
-    if (trySymlink(join(outsideDir, 'missing.sqlite'), join(dbAsDangling, 'graphs.sqlite'), 'file')) {
+    const missingDbPath = join(outsideDir, 'missing.sqlite');
+    const danglingDbPath = join(dbAsDangling, 'graphs.sqlite');
+    if (trySymlink(missingDbPath, danglingDbPath, 'file')) {
       assert.throws(() => new Store(dbAsDangling), { code: 'PERSISTENCE_ERROR' });
+      assert.equal(existsSync(missingDbPath), false);
+      assert.equal(lstatSync(danglingDbPath).isSymbolicLink(), true);
     }
   });
 

@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -64,6 +65,24 @@ function makeEnv(dir: string, extra: Record<string, string | undefined> = {}): N
 
 function randomToken(): string {
   return randomBytes(32).toString('hex');
+}
+
+function trySymlink(target: string, path: string, type: 'file' | 'dir' | 'junction'): boolean {
+  try {
+    symlinkSync(target, path, type);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EPERM' || code === 'EACCES') return false;
+    throw err;
+  }
+}
+
+function tryDirLink(target: string, path: string): boolean {
+  return (
+    trySymlink(target, path, 'dir') ||
+    (process.platform === 'win32' && trySymlink(target, path, 'junction'))
+  );
 }
 
 function writeDescriptor(dir: string, value: unknown): string {
@@ -275,15 +294,71 @@ describe('CLI flags and validation', () => {
     assert.throws(() => ensureWorkspaceDirectory(filePath), /not a directory/);
 
     const dangling = join(parent, 'dangling-link');
-    let linked = false;
-    try {
-      symlinkSync(join(parent, 'missing-target'), dangling);
-      linked = true;
-    } catch {
-      /* Symlink creation may require privileges on Windows. */
-    }
-    if (linked) {
+    const missingTarget = join(parent, 'missing-target');
+    if (tryDirLink(missingTarget, dangling)) {
       assert.throws(() => ensureWorkspaceDirectory(dangling), /not a directory/);
+      assert.equal(existsSync(missingTarget), false);
+    }
+  });
+
+  it('rejects non-regular and symlinked owner lock paths without creating link targets', async (t) => {
+    const outsideDir = makeTempDir();
+    const lockAsDir = makeTempDir();
+    const lockAsDirLink = makeTempDir();
+    const lockAsDanglingDirLink = makeTempDir();
+    const lockAsLink = makeTempDir();
+    const lockAsDangling = makeTempDir();
+    t.after(() => {
+      for (const dir of [
+        outsideDir,
+        lockAsDir,
+        lockAsDirLink,
+        lockAsDanglingDirLink,
+        lockAsLink,
+        lockAsDangling,
+      ]) {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+      }
+    });
+
+    mkdirSync(join(lockAsDir, 'owner.sqlite'));
+    await assert.rejects(() => daemon(makeEnv(lockAsDir)), /non-regular file/);
+    assert.equal(existsSync(join(lockAsDir, 'daemon.json')), false);
+
+    const targetDir = join(outsideDir, 'lock-dir');
+    mkdirSync(targetDir);
+    if (tryDirLink(targetDir, join(lockAsDirLink, 'owner.sqlite'))) {
+      await assert.rejects(() => daemon(makeEnv(lockAsDirLink)), /symbolic link/);
+      assert.deepEqual(readdirSync(targetDir), []);
+      assert.equal(existsSync(join(lockAsDirLink, 'daemon.json')), false);
+    } else {
+      t.diagnostic('Directory symlink/junction creation not permitted in this environment');
+    }
+
+    const missingLockDir = join(outsideDir, 'missing-lock-dir');
+    if (tryDirLink(missingLockDir, join(lockAsDanglingDirLink, 'owner.sqlite'))) {
+      await assert.rejects(() => daemon(makeEnv(lockAsDanglingDirLink)), /symbolic link/);
+      assert.equal(existsSync(missingLockDir), false);
+      assert.equal(existsSync(join(lockAsDanglingDirLink, 'daemon.json')), false);
+    }
+
+    const realLockPath = join(outsideDir, 'real-owner.sqlite');
+    const realLockDb = new DatabaseSync(realLockPath);
+    realLockDb.close();
+    if (trySymlink(realLockPath, join(lockAsLink, 'owner.sqlite'), 'file')) {
+      await assert.rejects(() => daemon(makeEnv(lockAsLink)), /symbolic link/);
+      assert.equal(existsSync(join(lockAsLink, 'daemon.json')), false);
+    } else {
+      t.diagnostic('File symlink creation not permitted in this environment');
+    }
+
+    const missingLockPath = join(outsideDir, 'missing-owner.sqlite');
+    const danglingLockPath = join(lockAsDangling, 'owner.sqlite');
+    if (trySymlink(missingLockPath, danglingLockPath, 'file')) {
+      await assert.rejects(() => daemon(makeEnv(lockAsDangling)), /symbolic link/);
+      assert.equal(existsSync(missingLockPath), false);
+      assert.equal(lstatSync(danglingLockPath).isSymbolicLink(), true);
+      assert.equal(existsSync(join(lockAsDangling, 'daemon.json')), false);
     }
   });
 });

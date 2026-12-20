@@ -1,6 +1,6 @@
 {
   "name": "desmos-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Local MCP gateway and interactive graph workspace for the Desmos Graphing Calculator",
   "type": "module",

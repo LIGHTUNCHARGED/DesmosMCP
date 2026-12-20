@@ -39,17 +39,40 @@ const safely = (fn: () => void) => {
     /* Preserve primary error. */
   }
 };
+function assertRegularStat(stat: { isSymbolicLink(): boolean; isFile(): boolean }, label: string) {
+  if (stat.isSymbolicLink())
+    throw new Fault('PERSISTENCE_ERROR', `${label} must not be a symbolic link`);
+  if (!stat.isFile()) throw new Fault('PERSISTENCE_ERROR', `${label} must be a regular file`);
+}
 function ensureRegularFile(path: string, mode: number, label: string) {
+  try {
+    assertRegularStat(lstatSync(path), label);
+    return;
+  } catch (err) {
+    if (err instanceof Fault) throw err;
+    const code = errno(err);
+    if (code === 'ELOOP') throw new Fault('PERSISTENCE_ERROR', `${label} must not be a symbolic link`);
+    if (code !== 'ENOENT') throw err;
+  }
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | O_NOFOLLOW, mode);
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile()) throw new Fault('PERSISTENCE_ERROR', `${label} must be a regular file`);
+    const current = lstatSync(path, { bigint: true });
+    assertRegularStat(current, label);
+    if (
+      opened.ino !== 0n &&
+      current.ino !== 0n &&
+      (current.dev !== opened.dev || current.ino !== opened.ino)
+    )
+      throw new Fault('PERSISTENCE_ERROR', `${label} changed during creation`);
   } catch (err) {
+    if (err instanceof Fault) throw err;
     const code = errno(err);
     if (code === 'ELOOP') throw new Fault('PERSISTENCE_ERROR', `${label} must not be a symbolic link`);
     if (code !== 'EEXIST') throw err;
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isFile())
-      throw new Fault('PERSISTENCE_ERROR', `${label} must be a regular file`);
+    assertRegularStat(lstatSync(path), label);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
