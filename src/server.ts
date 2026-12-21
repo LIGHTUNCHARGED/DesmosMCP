@@ -1381,3 +1381,5 @@ export function createServer(dispatch: Dispatch): McpServer {
 
   return server;
 }
+
+export { createServer as createMCPServer };
