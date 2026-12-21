@@ -2,7 +2,7 @@ name: Checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, remote-mcp]
   pull_request:
   workflow_dispatch:
 
@@ -49,3 +49,31 @@ jobs:
 
       - name: Validate release package and npx stdio lifecycle
         run: npm run test:package
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build the remote gateway
+        run: docker build -t desmos-remote:check .
+      - name: Check configuration gates and isolated loopback health
+        run: |
+          set -eu
+          if docker run --network none --rm desmos-remote:check; then exit 1; fi
+          docker run --network none --rm --entrypoint node desmos-remote:check -e '
+            const {existsSync} = require("node:fs");
+            const {chromium} = require("playwright-core");
+            if (!process.getuid() || !existsSync(chromium.executablePath())) process.exit(1);'
+          docker run -d --network none --name check desmos-remote:check node --input-type=module -e '
+            import {startRemote} from "./dist/remote.js";
+            import {remoteConfig} from "./dist/remote-config.js";
+            await startRemote(remoteConfig({}));'
+          trap 'docker logs check; docker rm -f check' EXIT
+          for n in {1..15}; do
+            if docker exec check node -e 'fetch("http://127.0.0.1:3000/health/live").then(r=>process.exit(r.ok?0:1))'; then exit 0; fi
+            sleep 1
+          done
+          exit 1

@@ -1,0 +1,17 @@
+**
+!package.json
+!package-lock.json
+!README.md
+!tsconfig.json
+!src/
+!src/*.ts
+!web/
+!web/*.ts
+!web/*.tsx
+!web/*.css
+!web/index.html
+!docs/
+!docs/agent-guide.md
+!docs/tool-reference.md
+!scripts/
+!scripts/pack-release.mjs

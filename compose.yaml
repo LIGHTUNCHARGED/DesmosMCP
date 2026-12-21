@@ -1,0 +1,22 @@
+services:
+  mcp:
+    build: .
+    init: true
+    env_file: .env.remote
+    ports:
+      - '127.0.0.1:3000:3000'
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    shm_size: 1gb
+    mem_limit: 4g
+    cpus: 2
+    pids_limit: 512
+    stop_grace_period: 90s
+volumes:
+  data:
