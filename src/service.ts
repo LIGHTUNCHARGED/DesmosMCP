@@ -264,18 +264,152 @@ function expectState(result: Reply, id: string) {
   return result;
 }
 
+export interface GraphServiceOptions {
+  headlessOnly?: boolean;
+  idleMs?: number;
+}
+
 export class GraphService {
   private queues = new Map<string, { tail: Promise<void>; count: number }>();
   private launchWaiters = new Map<string, number>();
   private pendingChanges = new Map<string, { promise: Promise<void>; target: number }>();
   private sessions = new Map<string, Attachment>();
   private launching = new Map<string, Promise<void>>();
+  private releasing = new Map<string, Promise<void>>();
+  private idleTimers = new Map<string, NodeJS.Timeout>();
+  private lastActivity = new Map<string, number>();
+  private activeRuns = new Map<string, number>();
+  private headlessOnly: boolean;
+  private idleMs?: number;
+  private stopped = false;
+  private storeClosed = false;
   startHeadless?: (id: string) => Promise<void>;
   releaseGraph?: (id: string) => Promise<void>;
   constructor(
     private store: Store,
     public origin: string,
-  ) {}
+    options: GraphServiceOptions = {},
+  ) {
+    if (options.idleMs !== undefined && (!Number.isFinite(options.idleMs) || options.idleMs <= 0))
+      throw new Error('Invalid idleMs');
+    this.headlessOnly = options.headlessOnly ?? false;
+    this.idleMs = options.idleMs;
+  }
+  stopIdle() {
+    this.stopped = true;
+    for (const timer of this.idleTimers.values()) clearTimeout(timer);
+    this.idleTimers.clear();
+    this.lastActivity.clear();
+  }
+  markStoreClosed() {
+    this.storeClosed = true;
+    this.stopIdle();
+  }
+  private clearIdle(id: string) {
+    const timer = this.idleTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.idleTimers.delete(id);
+    }
+  }
+  private scheduleIdle(id: string, delayMs: number) {
+    this.clearIdle(id);
+    if (!this.idleMs || this.stopped || this.storeClosed || !this.sessions.has(id)) return;
+    const wait = Math.max(0, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(id);
+      void this.evictIfIdle(id);
+    }, wait);
+    timer.unref();
+    this.idleTimers.set(id, timer);
+  }
+  private trackActive(id: string, delta: 1 | -1) {
+    if (!this.idleMs) return;
+    const next = (this.activeRuns.get(id) ?? 0) + delta;
+    if (delta === 1) {
+      this.activeRuns.set(id, next);
+      if (!this.stopped && !this.storeClosed) this.lastActivity.set(id, Date.now());
+      this.clearIdle(id);
+      return;
+    }
+    if (next <= 0) {
+      this.activeRuns.delete(id);
+      if (!this.stopped && !this.storeClosed && this.sessions.has(id)) {
+        this.lastActivity.set(id, Date.now());
+        this.scheduleIdle(id, this.idleMs);
+      } else {
+        this.lastActivity.delete(id);
+      }
+    } else {
+      this.activeRuns.set(id, next);
+    }
+  }
+  private releaseWithTracking(id: string): Promise<void> {
+    if (!this.releaseGraph) return Promise.resolve();
+    const existing = this.releasing.get(id);
+    if (existing) return existing;
+    let promise: Promise<void>;
+    try {
+      promise = Promise.resolve(this.releaseGraph(id));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const task = promise.finally(() => {
+      if (this.releasing.get(id) === task) this.releasing.delete(id);
+    });
+    this.releasing.set(id, task);
+    return task;
+  }
+  async evictIfIdle(id: string): Promise<boolean> {
+    if (!this.idleMs || this.stopped || this.storeClosed) return false;
+    const session = this.sessions.get(id);
+    if (!session) return false;
+    if ((this.activeRuns.get(id) ?? 0) > 0 || this.launching.has(id)) return false;
+    const elapsed = Date.now() - (this.lastActivity.get(id) ?? 0);
+    if (elapsed < this.idleMs) {
+      this.scheduleIdle(id, this.idleMs - elapsed);
+      return false;
+    }
+    let evicted = false;
+    await this.serial(
+      id,
+      async () => {
+        if (this.stopped || this.storeClosed) return;
+        const current = this.sessions.get(id);
+        if (!current || current !== session) return;
+        if ((this.activeRuns.get(id) ?? 0) > 0 || this.launching.has(id)) return;
+        const currentElapsed = Date.now() - (this.lastActivity.get(id) ?? 0);
+        if (currentElapsed < this.idleMs!) {
+          this.scheduleIdle(id, this.idleMs! - currentElapsed);
+          return;
+        }
+        let flushSucceeded = false;
+        try {
+          const graph = this.store.get(id);
+          const flushed = await this.flush(graph, current);
+          if (!this.storeClosed) this.store.checkpoint(flushed);
+          flushSucceeded = true;
+        } catch {
+          // A hung/crashed browser or concurrently deleted graph leaves committed state intact.
+        }
+        if (this.stopped || this.storeClosed || this.sessions.get(id) !== current) return;
+        if (flushSucceeded) {
+          if ((this.activeRuns.get(id) ?? 0) > 0 || this.launching.has(id)) return;
+          const postElapsed = Date.now() - (this.lastActivity.get(id) ?? 0);
+          if (postElapsed < this.idleMs!) {
+            this.scheduleIdle(id, this.idleMs! - postElapsed);
+            return;
+          }
+        }
+        this.detach(current.adapter);
+        current.adapter.disconnect('Idle evicted');
+        await this.releaseWithTracking(id).catch(() => {});
+        evicted = true;
+      },
+      true,
+    ).catch(() => {});
+    return evicted;
+  }
   private async serial<T>(id: string, work: () => Promise<T>, bypassLimit = false) {
     let entry = this.queues.get(id);
     if (!bypassLimit && (entry?.count ?? 0) >= MAX_QUEUE_DEPTH)
@@ -306,8 +440,11 @@ export class GraphService {
         this.serial(
           id,
           async () => {
+            if (this.storeClosed) return;
             const session = this.sessions.get(id);
-            if (session) this.store.checkpoint(await this.flush(this.store.get(id), session));
+            if (!session) return;
+            const flushed = await this.flush(this.store.get(id), session);
+            if (!this.storeClosed) this.store.checkpoint(flushed);
           },
           true,
         ),
@@ -356,8 +493,17 @@ export class GraphService {
     return this.serial(
       id,
       async () => {
-        if (a.hello.calculatorType !== '2d' || a.hello.kind === 'extension')
-          throw new Fault('UNSUPPORTED_CAPABILITY', 'Only embedded 2D calculators are supported');
+        if (
+          a.hello.calculatorType !== '2d' ||
+          a.hello.kind === 'extension' ||
+          (this.headlessOnly && a.hello.kind !== 'headless')
+        )
+          throw new Fault(
+            'UNSUPPORTED_CAPABILITY',
+            this.headlessOnly
+              ? 'Only headless 2D calculators are supported on remote workers'
+              : 'Only embedded 2D calculators are supported',
+          );
         requireCaps(a, ['snapshot', 'restore', 'readExpressions']);
         const existing = this.sessions.get(id);
         if (existing && (existing.adapter.hello.kind !== 'headless' || a.hello.kind !== 'web-app'))
@@ -386,6 +532,10 @@ export class GraphService {
         g = { ...g, ...state.frame };
         this.store.checkpoint(g);
         this.sessions.set(id, { adapter: a, sequence: state.eventSequence });
+        if (this.idleMs && !this.stopped && !this.storeClosed) {
+          this.lastActivity.set(id, Date.now());
+          if ((this.activeRuns.get(id) ?? 0) === 0) this.scheduleIdle(id, this.idleMs);
+        }
         this.announce(
           g,
           'system',
@@ -396,7 +546,12 @@ export class GraphService {
     );
   }
   detach(a: Adapter) {
-    if (this.sessions.get(a.hello.sessionId)?.adapter === a) this.sessions.delete(a.hello.sessionId);
+    const id = a.hello.sessionId;
+    if (this.sessions.get(id)?.adapter === a) {
+      this.sessions.delete(id);
+      this.clearIdle(id);
+      this.lastActivity.delete(id);
+    }
   }
   changed(a: Adapter, sequence: number): Promise<void> {
     const id = a.hello.sessionId;
@@ -509,33 +664,44 @@ export class GraphService {
       if (!validId) throw new Fault('INVALID_INPUT', 'Missing or invalid graphId');
       const bypassLimit = actor === 'user' && (name === 'pause_access' || name === 'delete_graph');
       const graph = this.store.get(id);
-      if (
-        (liveReads.has(name) || writes.has(name)) &&
-        !this.sessions.has(id) &&
-        this.startHeadless &&
-        (!graph.paused || actor === 'user')
-      ) {
-        const early = this.precheckBeforeHeadless(id, graph, name, args, actor);
-        if (early) return early;
-        const queued = this.queues.get(id)?.count ?? 0;
-        const waiting = this.launchWaiters.get(id) ?? 0;
-        if (!bypassLimit && queued + waiting >= MAX_QUEUE_DEPTH)
-          throw new Fault('GRAPH_BUSY', 'Too many queued requests for this graph');
-        this.launchWaiters.set(id, waiting + 1);
-        try {
-          let task = this.launching.get(id);
-          if (!task) {
-            task = this.startHeadless(id).finally(() => this.launching.delete(id));
-            this.launching.set(id, task);
+      this.trackActive(id, 1);
+      try {
+        if (
+          (liveReads.has(name) || writes.has(name)) &&
+          !this.sessions.has(id) &&
+          this.startHeadless &&
+          !this.stopped &&
+          !this.storeClosed &&
+          (!graph.paused || actor === 'user')
+        ) {
+          const early = this.precheckBeforeHeadless(id, graph, name, args, actor);
+          if (early) return early;
+          const queued = this.queues.get(id)?.count ?? 0;
+          const waiting = this.launchWaiters.get(id) ?? 0;
+          if (!bypassLimit && queued + waiting >= MAX_QUEUE_DEPTH)
+            throw new Fault('GRAPH_BUSY', 'Too many queued requests for this graph');
+          this.launchWaiters.set(id, waiting + 1);
+          try {
+            const pendingRelease = this.releasing.get(id);
+            if (pendingRelease) await pendingRelease;
+            if (!this.sessions.has(id) && !this.stopped && !this.storeClosed) {
+              let task = this.launching.get(id);
+              if (!task) {
+                task = this.startHeadless(id).finally(() => this.launching.delete(id));
+                this.launching.set(id, task);
+              }
+              await task;
+            }
+          } finally {
+            const next = (this.launchWaiters.get(id) ?? 1) - 1;
+            if (next <= 0) this.launchWaiters.delete(id);
+            else this.launchWaiters.set(id, next);
           }
-          await task;
-        } finally {
-          const next = (this.launchWaiters.get(id) ?? 1) - 1;
-          if (next <= 0) this.launchWaiters.delete(id);
-          else this.launchWaiters.set(id, next);
         }
+        return await this.serial(id, () => this.execute(id, name, args, actor), bypassLimit);
+      } finally {
+        this.trackActive(id, -1);
       }
-      return await this.serial(id, () => this.execute(id, name, args, actor), bypassLimit);
     } catch (err) {
       const base = validId
         ? err instanceof Fault && INFO_ERROR_CODES.has(err.code)
@@ -592,8 +758,10 @@ export class GraphService {
     if (deleting) {
       const { cleanupPending } = this.store.deleteGraph(id, g.revision);
       this.sessions.delete(id);
+      this.clearIdle(id);
+      this.lastActivity.delete(id);
       s?.adapter.disconnect(cleanupPending ? 'GRAPH_DELETED_PENDING' : 'GRAPH_DELETED');
-      await this.releaseGraph?.(id);
+      await this.releaseWithTracking(id);
       return { status: 'applied', graphId: id, revision: g.revision, deleted: true, cleanupPending };
     }
     const ok = { ...info, status: 'ok' };
@@ -744,8 +912,12 @@ export class GraphService {
       this.store.finish(op, result);
       this.announce(g, actor, name, 'error');
       if (uncertain) {
+        const wasCurrent = this.sessions.get(id)?.adapter === a;
         this.detach(a);
         a.disconnect('Execution uncertain');
+        if (wasCurrent && this.headlessOnly && this.releaseGraph) {
+          await this.releaseWithTracking(id).catch(() => {});
+        }
       }
       return result;
     }

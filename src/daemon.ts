@@ -1,10 +1,11 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import type { Duplex } from 'node:stream';
 import { z } from 'zod/v4';
 import { bridge } from './bridge.js';
 import { DomainError } from './domain.js';
-import { Headless } from './headless.js';
+import { Headless, WORKER_COOKIE_NAME } from './headless.js';
 import { Fault, MAX_BYTES } from './protocol.js';
 import { GraphService, failure } from './service.js';
 import { Store } from './store.js';
@@ -52,11 +53,76 @@ function hasDuplicateHeaders(req: IncomingMessage) {
   return false;
 }
 
-function validBearer(header: string | undefined, expected: string) {
-  if (!header?.startsWith('Bearer ')) return false;
-  const actual = createHash('sha256').update(header.slice(7)).digest();
+function hasDuplicateHeader(req: IncomingMessage, target: string) {
+  let seen = false;
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    if (req.rawHeaders[i].toLowerCase() !== target) continue;
+    if (seen) return true;
+    seen = true;
+  }
+  return false;
+}
+
+function validSecret(actualValue: string, expected: string) {
+  const actual = createHash('sha256').update(actualValue).digest();
   const target = createHash('sha256').update(expected).digest();
   return timingSafeEqual(actual, target);
+}
+
+function validBearer(header: string | undefined, expected: string) {
+  if (!header?.startsWith('Bearer ')) return false;
+  return validSecret(header.slice(7), expected);
+}
+
+function validWorkerCookie(req: IncomingMessage, expected: string) {
+  if (hasDuplicateHeader(req, 'cookie')) return false;
+  const raw = req.headers.cookie;
+  if (!raw) return false;
+  let value: string | undefined;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const name = part.slice(0, eq).trim();
+    if (name !== WORKER_COOKIE_NAME) continue;
+    if (value !== undefined) return false;
+    value = part.slice(eq + 1).trim();
+  }
+  if (value === undefined) return false;
+  return validSecret(value, expected);
+}
+
+async function waitBounded(work: Promise<unknown>, timeoutMs: number) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      work.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function validateRemoteOptions(remote: RemoteRuntimeOptions): string {
+  if (!remote.store || typeof remote.store !== 'object') throw new Error('Invalid remote store');
+  if (!Number.isSafeInteger(remote.maxGraphs) || remote.maxGraphs < 1)
+    throw new Error('Invalid remote maxGraphs');
+  if (!Number.isFinite(remote.idleMs) || remote.idleMs <= 0) throw new Error('Invalid remote idleMs');
+  if (typeof remote.development !== 'boolean') throw new Error('Invalid remote development flag');
+  const raw = remote.apiKey;
+  if (typeof raw !== 'string') throw new Error('Invalid remote apiKey');
+  if (raw === '') {
+    if (remote.development) return DEMO;
+    throw new Error('Remote runtime requires an authorized Desmos API key');
+  }
+  if (CONTROL_CHAR_RE.test(raw) || raw.trim().length === 0) throw new Error('Invalid remote apiKey');
+  const trimmed = raw.trim();
+  if (trimmed === DEMO && !remote.development)
+    throw new Error('Public demo key is not permitted outside development mode');
+  return trimmed;
 }
 
 async function body(req: IncomingMessage, maxBytes = MAX_BYTES) {
@@ -118,6 +184,14 @@ async function serveFile(res: ServerResponse, path: string) {
     .writeHead(200, { 'content-type': mime + ';charset=utf-8', 'content-length': data.length })
     .end(data);
 }
+export interface RemoteRuntimeOptions {
+  store: Store;
+  maxGraphs: number;
+  idleMs: number;
+  development: boolean;
+  apiKey: string;
+}
+
 export interface Options {
   directory: string;
   token: string;
@@ -125,15 +199,28 @@ export interface Options {
   headless?: boolean;
   timeout?: number;
   onStop?: () => void;
+  remote?: RemoteRuntimeOptions;
 }
 export async function startDaemon(opts: Options) {
   if (!opts.token) throw new Error('Missing daemon token');
   if (opts.timeout !== undefined && (!Number.isFinite(opts.timeout) || opts.timeout <= 0))
     throw new Error('Invalid bridge timeout');
+  const remote = opts.remote;
+  const apiKey = remote ? validateRemoteOptions(remote) : process.env.DESMOS_API_KEY || DEMO;
+  const workerSecret = remote ? randomBytes(32).toString('base64url') : undefined;
   const version = packageVersion();
-  const store = new Store(opts.directory);
-  const service = new GraphService(store, '');
-  const apiKey = process.env.DESMOS_API_KEY || DEMO;
+  const store = remote ? remote.store : new Store(opts.directory);
+  const service = remote
+    ? new GraphService(store, '', { headlessOnly: true, idleMs: remote.idleMs })
+    : new GraphService(store, '');
+  let shuttingDown = false;
+  let storeClosed = false;
+  const closeStoreOnce = () => {
+    if (storeClosed) return;
+    storeClosed = true;
+    service.markStoreClosed();
+    store.close();
+  };
   if (apiKey === DEMO)
     console.error(
       'Desmos MCP uses the public development key for local personal testing. Set DESMOS_API_KEY for your authorized integration.',
@@ -169,7 +256,35 @@ export async function startDaemon(opts: Options) {
     timer.unref();
     socket.once('close', () => clearTimeout(timer));
   });
+  const existingUpgradeListeners = new Set(server.listeners('upgrade'));
   const hub = bridge(server, service, opts.timeout);
+  let guardedUpgrade: ((req: IncomingMessage, socket: Duplex, head: Buffer) => void) | undefined;
+  if (workerSecret) {
+    const added = server
+      .listeners('upgrade')
+      .filter((listener) => !existingUpgradeListeners.has(listener)) as ((
+      req: IncomingMessage,
+      socket: Duplex,
+      head: Buffer,
+    ) => void)[];
+    const bridgeUpgrade = added.at(-1);
+    if (!bridgeUpgrade) throw new Error('Expected bridge upgrade listener');
+    server.off('upgrade', bridgeUpgrade);
+    guardedUpgrade = (req, socket, head) => {
+      if (shuttingDown || !validWorkerCookie(req, workerSecret)) {
+        socket.once('error', () => socket.destroy());
+        if (!socket.destroyed) {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          const timer = setTimeout(() => socket.destroy(), 2000);
+          timer.unref();
+          socket.once('close', () => clearTimeout(timer));
+        }
+        return;
+      }
+      bridgeUpgrade(req, socket, head);
+    };
+    server.on('upgrade', guardedUpgrade);
+  }
   const listen = () =>
     new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -184,14 +299,24 @@ export async function startDaemon(opts: Options) {
     addr = server.address();
     if (!addr || typeof addr === 'string') throw new Error('Expected loopback address');
   } catch (err) {
+    if (guardedUpgrade) server.off('upgrade', guardedUpgrade);
     hub.close();
     server.close();
-    store.close();
+    closeStoreOnce();
     throw err;
   }
   const host = '127.0.0.1:' + addr.port;
   const origin = (service.origin = 'http://' + host);
-  const runner = opts.headless ? new Headless(origin) : undefined;
+  const runner = remote
+    ? new Headless(origin, {
+        maxGraphs: remote.maxGraphs,
+        sandbox: true,
+        workerSecret,
+        blockExternal: true,
+      })
+    : opts.headless
+      ? new Headless(origin)
+      : undefined;
   if (runner) service.startHeadless = (id) => runner.open(id);
   service.releaseGraph = async (id) => {
     hub.revoke(id);
@@ -206,6 +331,13 @@ export async function startDaemon(opts: Options) {
       'Content-Security-Policy',
       `default-src 'self'; script-src 'self' 'unsafe-eval' https://www.desmos.com/api/v1.12/; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; font-src 'self' data: https://www.desmos.com; connect-src 'self' ws://${host}; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
     );
+    if (remote && shuttingDown)
+      return reply(
+        res,
+        { status: 'error', code: 'DISCONNECTED', message: 'Worker shutting down' },
+        503,
+        true,
+      );
     const deny = () => reply(res, { status: 'error', code: 'UNAUTHORIZED' }, 403, true);
     const url = req.url;
     if (
@@ -219,7 +351,10 @@ export async function startDaemon(opts: Options) {
       (req.headers.origin !== undefined && req.headers.origin !== origin)
     )
       return deny();
-    if (req.method === 'GET') return serveFile(res, url);
+    if (req.method === 'GET') {
+      if (workerSecret && (url === '/' || !validWorkerCookie(req, workerSecret))) return deny();
+      return serveFile(res, url);
+    }
     if (
       req.method !== 'POST' ||
       req.headers['content-type'] !== 'application/json' ||
@@ -230,13 +365,20 @@ export async function startDaemon(opts: Options) {
     if (ipc) {
       if (!validBearer(req.headers.authorization, opts.token) || req.headers.origin !== undefined)
         return deny();
-    } else if (req.headers.origin !== origin || req.headers['x-desmos-workspace'] !== '1') return deny();
+    } else if (
+      req.headers.origin !== origin ||
+      req.headers['x-desmos-workspace'] !== '1' ||
+      (workerSecret && !validWorkerCookie(req, workerSecret))
+    )
+      return deny();
     if (url === '/pair') {
       const { graphId, headless } = pairing.parse(await body(req, MAX_PAIR_BYTES));
       if (headless && !runner) return deny();
+      if (remote && !headless) return deny();
       store.get(graphId);
       return reply(res, { apiKey, token: hub.pair(graphId, headless) });
     }
+    if (remote && url === '/api') return deny();
     if (!ipc && url !== '/api') return deny();
     const { name, args } = input.parse(await body(req));
     if (ipc && name === 'status')
@@ -267,15 +409,32 @@ export async function startDaemon(opts: Options) {
     service,
     close() {
       return (closing ??= (async () => {
+        shuttingDown = true;
+        service.stopIdle();
         const closed = new Promise<void>((done) => server.close(() => done()));
         server.closeIdleConnections();
+        if (remote) {
+          const checkpointBudget = Math.min(Math.max(opts.timeout ?? 5_000, 100), 5_000);
+          try {
+            await waitBounded(service.checkpointAll(), checkpointBudget);
+            if (guardedUpgrade) server.off('upgrade', guardedUpgrade);
+            hub.close();
+            server.closeAllConnections();
+            await waitBounded(runner?.close() ?? Promise.resolve(), 3_000);
+            await waitBounded(service.drain(), 1_000);
+            await waitBounded(closed, 1_000);
+          } finally {
+            closeStoreOnce();
+          }
+          return;
+        }
         await service.checkpointAll();
         hub.close();
         server.closeAllConnections();
         await runner?.close();
         await service.drain();
         await closed;
-        store.close();
+        closeStoreOnce();
       })());
     },
   };
