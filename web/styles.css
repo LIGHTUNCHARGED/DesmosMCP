@@ -1306,7 +1306,8 @@ a {
   min-width: 0;
 }
 
-.workspace-banner.is-error .workspace-banner-msg {
+.workspace-banner.is-error .workspace-banner-msg,
+.workspace-banner.is-warn .workspace-banner-msg {
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -2139,6 +2140,121 @@ a {
     left: 12px;
     right: 12px;
     max-width: none;
+  }
+}
+
+.inline-alert.is-warn-alert {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* Hosted replica sync bar & conflict panel */
+.hosted-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 12px;
+  background: #fafbfa;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.hosted-bar-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hosted-bar-label {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hosted-bar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.hosted-conflict-panel {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-border);
+  color: var(--warn);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.hosted-conflict-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.hosted-conflict-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+
+.hosted-conflict-title svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.hosted-conflict-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-left: 21px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.hosted-conflict-actions,
+.hosted-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+  .hosted-bar {
+    padding: 6px 8px;
+  }
+
+  .hosted-bar-actions {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+
+  .hosted-bar-actions .btn-xs,
+  .hosted-conflict-actions .btn-xs,
+  .hosted-inline-actions .btn-xs {
+    height: 30px;
+    padding: 0 9px;
   }
 }
 

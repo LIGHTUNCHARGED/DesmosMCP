@@ -18,6 +18,7 @@ import {
   Home,
   Image,
   Loader2,
+  LogOut,
   PanelLeft,
   PanelLeftClose,
   Pause,
@@ -26,6 +27,7 @@ import {
   Redo2,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Shield,
   ShieldOff,
@@ -37,8 +39,17 @@ import {
   X,
 } from 'lucide-react';
 import { Fault } from '../src/protocol.js';
-import { call, mount } from './client.js';
-import type { Summary, View } from './client.js';
+import {
+  call,
+  logoutHostedSession,
+  mount,
+  mountHosted,
+  onSessionExpired,
+  type HostedMountHandle,
+  type Summary,
+  type View,
+} from './client.js';
+import { isAuthError, isHostedMode } from './hosted.js';
 
 /* ==========================================================================
    Types
@@ -1249,9 +1260,12 @@ function DeleteGraphDialog({
 }
 
 function HomeScreen() {
+  const hostedMode = isHostedMode();
   const [graphs, setGraphs] = useState<Summary[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [titleInput, setTitleInput] = useState('');
   const [creatingKey, setCreatingKey] = useState<string | null>(null);
   const [openingId, setOpeningId] = useState<string | null>(null);
@@ -1268,13 +1282,42 @@ function HomeScreen() {
       const errMsg = extractResultError(res);
       if (errMsg) throw new Error(errMsg);
       setGraphs(isSummaryList(res.graphs) ? res.graphs : []);
+      setSessionExpired(false);
       setError(null);
     } catch (err) {
+      if (hostedMode && isAuthError(err)) {
+        setSessionExpired(true);
+      }
       setError(getErrorMessage(err));
     } finally {
       setLoadingList(false);
     }
+  }, [hostedMode]);
+
+  const handleSignOut = useCallback(async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    setError(null);
+    try {
+      const redirect = await logoutHostedSession();
+      window.location.replace(redirect);
+    } catch (err) {
+      setError(getErrorMessage(err));
+      setSigningOut(false);
+    }
+  }, [signingOut]);
+
+  const handleSignIn = useCallback(() => {
+    window.location.assign(window.location.pathname + window.location.search);
   }, []);
+
+  useEffect(() => {
+    if (!hostedMode) return;
+    return onSessionExpired(() => {
+      setSessionExpired(true);
+      setError('Your session has expired. Sign in again to continue.');
+    });
+  }, [hostedMode]);
 
   const {
     deleteTarget,
@@ -1390,7 +1433,7 @@ function HomeScreen() {
     );
   }, [graphs, searchQuery]);
 
-  const busy = creatingKey !== null || importing || deletingId !== null;
+  const busy = creatingKey !== null || importing || deletingId !== null || signingOut || sessionExpired;
 
   return (
     <div className="home-shell">
@@ -1406,7 +1449,7 @@ function HomeScreen() {
         <a href="/" className="home-brand">
           <BrandMark size={24} />
           <span className="home-brand-name">Desmos MCP</span>
-          <span className="home-brand-tag">Local</span>
+          <span className="home-brand-tag">{hostedMode ? 'Hosted' : 'Local'}</span>
         </a>
 
         <div className="home-header-actions">
@@ -1428,11 +1471,36 @@ function HomeScreen() {
             {creatingKey === 'blank' ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}
             <span>New graph</span>
           </button>
+          {hostedMode && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleSignOut()}
+              disabled={signingOut}
+              title="Sign out"
+            >
+              {signingOut ? <Loader2 size={14} className="spin" /> : <LogOut size={14} />}
+              <span className="label-desktop">Sign out</span>
+            </button>
+          )}
         </div>
       </header>
 
       <main className="home-main">
-        {error && (
+        {sessionExpired && (
+          <div className="inline-alert is-warn-alert" role="alert">
+            <div className="inline-alert-content">
+              <AlertCircle size={15} aria-hidden="true" />
+              <span className="inline-alert-text">
+                Your session has expired. Sign in again to access your graphs.
+              </span>
+            </div>
+            <button type="button" className="btn btn-primary btn-sm" onClick={handleSignIn}>
+              Sign in
+            </button>
+          </div>
+        )}
+        {error && !sessionExpired && (
           <div className="inline-alert" role="alert">
             <div className="inline-alert-content">
               <AlertCircle size={15} aria-hidden="true" />
@@ -1679,7 +1747,9 @@ function HomeScreen() {
    ========================================================================== */
 
 function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
+  const hostedMode = isHostedMode();
   const calcContainerRef = useRef<HTMLDivElement | null>(null);
+  const hostedHandleRef = useRef<HostedMountHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1688,6 +1758,9 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
   const [view, setView] = useState<View | null>(null);
   const [mountError, setMountError] = useState<string | null>(null);
   const [mountAttempt, setMountAttempt] = useState(0);
+  const [confirmDiscardRefresh, setConfirmDiscardRefresh] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [hostedSessionExpired, setHostedSessionExpired] = useState(false);
 
   const [graphs, setGraphs] = useState<Summary[]>([]);
   const [loadingGraphs, setLoadingGraphs] = useState(false);
@@ -1750,31 +1823,73 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
 
     let cancelled = false;
     let instance: { destroy(): void } | null = null;
+    hostedHandleRef.current = null;
     setMountError(null);
 
-    mount(el, (nextState: View) => {
-      if (!cancelled) {
-        setView(nextState);
-      }
-    })
-      .then((mounted) => {
-        if (cancelled) {
-          mounted.destroy();
-          return;
-        }
-        instance = mounted;
-      })
-      .catch((err) => {
+    if (hostedMode) {
+      mountHosted(el, (nextState: View) => {
         if (!cancelled) {
-          setMountError(getErrorMessage(err));
+          setView(nextState);
+          if (nextState.hosted?.sessionExpired) setHostedSessionExpired(true);
+          else if (nextState.ready) setHostedSessionExpired(false);
         }
-      });
+      })
+        .then((mounted) => {
+          if (cancelled) {
+            mounted.destroy();
+            return;
+          }
+          instance = mounted;
+          hostedHandleRef.current = mounted;
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setMountError(getErrorMessage(err));
+          }
+        });
+    } else {
+      mount(el, (nextState: View) => {
+        if (!cancelled) {
+          setView(nextState);
+        }
+      })
+        .then((mounted) => {
+          if (cancelled) {
+            mounted.destroy();
+            return;
+          }
+          instance = mounted;
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setMountError(getErrorMessage(err));
+          }
+        });
+    }
 
     return () => {
       cancelled = true;
+      hostedHandleRef.current = null;
       instance?.destroy();
     };
-  }, [mountAttempt]);
+  }, [hostedMode, mountAttempt]);
+
+  useEffect(() => {
+    if (!hostedMode) return;
+    return onSessionExpired(() => {
+      setHostedSessionExpired(true);
+    });
+  }, [hostedMode]);
+
+  useEffect(() => {
+    if (!hostedMode || !view?.hosted?.dirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hostedMode, view?.hosted?.dirty]);
 
   // Keep document title synchronized
   useEffect(() => {
@@ -1896,42 +2011,139 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
     if (!view?.graphId) return;
     const nextPaused = !view.paused;
     void runAction('pause', async () => {
-      const res = await call('pause_access', { graphId: view.graphId, paused: nextPaused });
-      const errMsg = extractResultError(res);
-      if (errMsg) throw new Error(errMsg);
+      if (hostedMode && hostedHandleRef.current) {
+        await hostedHandleRef.current.togglePause(nextPaused);
+      } else {
+        const res = await call('pause_access', { graphId: view.graphId, paused: nextPaused });
+        const errMsg = extractResultError(res);
+        if (errMsg) throw new Error(errMsg);
+      }
       pushToast('ok', nextPaused ? 'Agent access paused.' : 'Agent access resumed.');
     });
-  }, [view, runAction, pushToast]);
+  }, [hostedMode, view, runAction, pushToast]);
+
+  const handleSaveChanges = useCallback(() => {
+    if (!hostedMode || !hostedHandleRef.current) return;
+    void runAction('save', async () => {
+      setBanner(null);
+      const saved = await hostedHandleRef.current!.saveChanges();
+      if (saved) {
+        setConfirmDiscardRefresh(false);
+        pushToast('ok', 'Changes saved.');
+        if (inspectorTab === 'history') void loadHistory();
+      }
+    });
+  }, [hostedMode, runAction, pushToast, inspectorTab, loadHistory]);
+
+  const handleRefreshReplica = useCallback(() => {
+    if (!hostedMode || !hostedHandleRef.current) return;
+    if (view?.hosted?.dirty || view?.hosted?.hasPlaybackPreview) {
+      setConfirmDiscardRefresh(true);
+      return;
+    }
+    setConfirmDiscardRefresh(false);
+    setBanner(null);
+    void runAction('refresh', async () => {
+      await hostedHandleRef.current!.refresh();
+      if (inspectorTab === 'history') void loadHistory();
+    });
+  }, [
+    hostedMode,
+    view?.hosted?.dirty,
+    view?.hosted?.hasPlaybackPreview,
+    runAction,
+    inspectorTab,
+    loadHistory,
+  ]);
+
+  const handleConfirmDiscardRefresh = useCallback(() => {
+    if (!hostedMode || !hostedHandleRef.current) return;
+    setConfirmDiscardRefresh(false);
+    setBanner(null);
+    void runAction('refresh', async () => {
+      await hostedHandleRef.current!.refresh({ forceDiscardDraft: true });
+      if (inspectorTab === 'history') void loadHistory();
+    });
+  }, [hostedMode, runAction, inspectorTab, loadHistory]);
+
+  const handleDiscardDraft = useCallback(() => {
+    if (!hostedMode || !hostedHandleRef.current) return;
+    setConfirmDiscardRefresh(false);
+    setBanner(null);
+    void runAction('discard', async () => {
+      await hostedHandleRef.current!.discardDraft();
+      pushToast('ok', 'Draft discarded.');
+    });
+  }, [hostedMode, runAction, pushToast]);
+
+  const handleTogglePreviewPlayback = useCallback(() => {
+    if (!hostedMode || !hostedHandleRef.current || !view?.hosted) return;
+    const nextPlaying = !view.hosted.previewPlaying;
+    void runAction('preview-toggle', async () => {
+      await hostedHandleRef.current!.setPreviewPlaying(nextPlaying);
+    });
+  }, [hostedMode, view?.hosted, runAction]);
+
+  const handleSignOut = useCallback(async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      const redirect = await logoutHostedSession();
+      window.location.replace(redirect);
+    } catch (err) {
+      setBanner({ kind: 'error', message: getErrorMessage(err) });
+      pushToast('error', getErrorMessage(err));
+      setSigningOut(false);
+    }
+  }, [signingOut, pushToast]);
+
+  const handleSignIn = useCallback(() => {
+    window.location.assign(window.location.pathname + window.location.search);
+  }, []);
 
   const handleUndo = useCallback(() => {
     if (!view?.ready) return;
     void runAction('undo', async () => {
-      const res = await call('undo_graph', {
-        graphId: view.graphId,
-        expectedRevision: view.revision,
-      });
-      const errMsg = extractResultError(res);
-      if (errMsg) throw new Error(errMsg);
+      const exec = () =>
+        call('undo_graph', {
+          graphId: view.graphId,
+          expectedRevision: view.revision,
+        });
+      if (hostedMode && hostedHandleRef.current) {
+        const ok = await hostedHandleRef.current.applyServerAction(exec, 'undo_graph');
+        if (!ok) return;
+      } else {
+        const res = await exec();
+        const errMsg = extractResultError(res);
+        if (errMsg) throw new Error(errMsg);
+      }
       setBanner(null);
       pushToast('ok', 'Undid last change.');
       if (inspectorTab === 'history') void loadHistory();
     });
-  }, [view, runAction, pushToast, inspectorTab, loadHistory]);
+  }, [hostedMode, view, runAction, pushToast, inspectorTab, loadHistory]);
 
   const handleRedo = useCallback(() => {
     if (!view?.ready) return;
     void runAction('redo', async () => {
-      const res = await call('redo_graph', {
-        graphId: view.graphId,
-        expectedRevision: view.revision,
-      });
-      const errMsg = extractResultError(res);
-      if (errMsg) throw new Error(errMsg);
+      const exec = () =>
+        call('redo_graph', {
+          graphId: view.graphId,
+          expectedRevision: view.revision,
+        });
+      if (hostedMode && hostedHandleRef.current) {
+        const ok = await hostedHandleRef.current.applyServerAction(exec, 'redo_graph');
+        if (!ok) return;
+      } else {
+        const res = await exec();
+        const errMsg = extractResultError(res);
+        if (errMsg) throw new Error(errMsg);
+      }
       setBanner(null);
       pushToast('ok', 'Redid change.');
       if (inspectorTab === 'history') void loadHistory();
     });
-  }, [view, runAction, pushToast, inspectorTab, loadHistory]);
+  }, [hostedMode, view, runAction, pushToast, inspectorTab, loadHistory]);
 
   const handleSaveSnapshot = useCallback(
     (e: React.FormEvent) => {
@@ -1955,40 +2167,60 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
     (revision: number) => {
       if (!view?.ready) return;
       void runAction(`rev-${revision}`, async () => {
-        const res = await call('restore_revision', {
-          graphId: view.graphId,
-          expectedRevision: view.revision,
-          revision,
-        });
-        const errMsg = extractResultError(res);
-        if (errMsg) throw new Error(errMsg);
+        const exec = () =>
+          call('restore_revision', {
+            graphId: view.graphId,
+            expectedRevision: view.revision,
+            revision,
+          });
+        if (hostedMode && hostedHandleRef.current) {
+          const ok = await hostedHandleRef.current.applyServerAction(
+            exec,
+            `restore_revision r${revision}`,
+          );
+          if (!ok) return;
+        } else {
+          const res = await exec();
+          const errMsg = extractResultError(res);
+          if (errMsg) throw new Error(errMsg);
+        }
         setConfirmRestoreKey(null);
         setBanner(null);
         pushToast('ok', `Restored revision r${revision}.`);
         await loadHistory();
       });
     },
-    [view, runAction, pushToast, loadHistory],
+    [hostedMode, view, runAction, pushToast, loadHistory],
   );
 
   const handleRestoreSnapshot = useCallback(
     (snap: SnapshotEntry) => {
       if (!view?.ready) return;
       void runAction(`snap-${snap.snapshotId}`, async () => {
-        const res = await call('restore_snapshot', {
-          graphId: view.graphId,
-          expectedRevision: view.revision,
-          snapshotId: snap.snapshotId,
-        });
-        const errMsg = extractResultError(res);
-        if (errMsg) throw new Error(errMsg);
+        const exec = () =>
+          call('restore_snapshot', {
+            graphId: view.graphId,
+            expectedRevision: view.revision,
+            snapshotId: snap.snapshotId,
+          });
+        if (hostedMode && hostedHandleRef.current) {
+          const ok = await hostedHandleRef.current.applyServerAction(
+            exec,
+            `restore_snapshot ${snap.label}`,
+          );
+          if (!ok) return;
+        } else {
+          const res = await exec();
+          const errMsg = extractResultError(res);
+          if (errMsg) throw new Error(errMsg);
+        }
         setConfirmRestoreKey(null);
         setBanner(null);
         pushToast('ok', `Restored snapshot “${snap.label}”.`);
         await loadHistory();
       });
     },
-    [view, runAction, pushToast, loadHistory],
+    [hostedMode, view, runAction, pushToast, loadHistory],
   );
 
   const handleExportJson = useCallback(() => {
@@ -2096,6 +2328,10 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
   );
 
   const handleToggleTickerPlay = useCallback(() => {
+    if (hostedMode && hostedHandleRef.current && view?.hosted) {
+      handleTogglePreviewPlayback();
+      return;
+    }
     if (!view?.ready || !view.ticker) return;
     const next: TickerConfig = {
       ...view.ticker,
@@ -2112,7 +2348,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
       setTickerDirty(false);
       pushToast('ok', next.playing ? 'Ticker started.' : 'Ticker paused.');
     });
-  }, [view, runAction, pushToast]);
+  }, [hostedMode, view, handleTogglePreviewPlayback, runAction, pushToast]);
 
   const handleApplyTicker = useCallback(
     (e: React.FormEvent) => {
@@ -2131,19 +2367,26 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
         open: tickerOpen,
       };
       void runAction('ticker-save', async () => {
-        const res = await call('configure_ticker', {
-          graphId: view.graphId,
-          expectedRevision: view.revision,
-          ticker,
-        });
-        const errMsg = extractResultError(res);
-        if (errMsg) throw new Error(errMsg);
+        const exec = () =>
+          call('configure_ticker', {
+            graphId: view.graphId,
+            expectedRevision: view.revision,
+            ticker,
+          });
+        if (hostedMode && hostedHandleRef.current) {
+          const ok = await hostedHandleRef.current.applyServerAction(exec, 'configure_ticker');
+          if (!ok) return;
+        } else {
+          const res = await exec();
+          const errMsg = extractResultError(res);
+          if (errMsg) throw new Error(errMsg);
+        }
         setTickerDirty(false);
         setBanner(null);
         pushToast('ok', 'Ticker updated.');
       });
     },
-    [view, tickerHandler, tickerMinStep, tickerPlaying, tickerOpen, runAction, pushToast],
+    [hostedMode, view, tickerHandler, tickerMinStep, tickerPlaying, tickerOpen, runAction, pushToast],
   );
 
   const toggleInspector = useCallback((tab: InspectorTab) => {
@@ -2153,11 +2396,27 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
   }, []);
 
   // Derive honest status label & visual tone directly from View
+  const hostedState = hostedMode ? view?.hosted : undefined;
+  const hasDraft = Boolean(hostedState?.dirty || hostedState?.hasPlaybackPreview);
+  const isSessionExpired = hostedMode && (hostedSessionExpired || Boolean(hostedState?.sessionExpired));
+
   const connectionStatus = useMemo(() => {
     if (mountError) return { label: 'Error', dotClass: 'is-error', pillClass: 'is-error' };
+    if (isSessionExpired) {
+      return { label: 'Session expired', dotClass: 'is-error', pillClass: 'is-error' };
+    }
     if (!view) return { label: 'Connecting', dotClass: 'is-warn', pillClass: 'is-warn' };
-    if (view.error) return { label: 'Error', dotClass: 'is-error', pillClass: 'is-error' };
+    if (view.error && !view.ready)
+      return { label: 'Error', dotClass: 'is-error', pillClass: 'is-error' };
     if (view.paused) return { label: 'Paused', dotClass: 'is-paused', pillClass: 'is-warn' };
+    if (hostedMode && view.ready) {
+      if (hostedState?.dirty) return { label: 'Draft', dotClass: 'is-warn', pillClass: 'is-warn' };
+      if (hostedState?.hasPlaybackPreview) {
+        return { label: 'Preview', dotClass: 'is-warn', pillClass: 'is-warn' };
+      }
+      return { label: 'Replica', dotClass: 'is-live', pillClass: 'is-live' };
+    }
+    if (view.error) return { label: 'Error', dotClass: 'is-error', pillClass: 'is-error' };
     if (view.ready) return { label: 'Live', dotClass: 'is-live', pillClass: 'is-live' };
     const normalized = view.status.toLowerCase();
     const label = view.status
@@ -2170,7 +2429,14 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
       return { label, dotClass: 'is-warn', pillClass: 'is-warn' };
     }
     return { label, dotClass: '', pillClass: 'is-slate' };
-  }, [mountError, view]);
+  }, [
+    mountError,
+    isSessionExpired,
+    view,
+    hostedMode,
+    hostedState?.dirty,
+    hostedState?.hasPlaybackPreview,
+  ]);
 
   const orderedActivity = useMemo(() => {
     if (!view?.activity) return [];
@@ -2181,9 +2447,21 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
     return [...revisions].sort((a, b) => b.revision - a.revision);
   }, [revisions]);
 
-  const canMutate = Boolean(view?.ready) && busyAction === null;
-  const activeBanner: BannerState | null =
+  const canMutate =
+    Boolean(view?.ready) &&
+    busyAction === null &&
+    !isSessionExpired &&
+    (!hostedMode || (!hasDraft && !hostedState?.saving && !hostedState?.refreshing));
+  const rawActiveBanner: BannerState | null =
     banner ?? (view?.error ? { kind: 'error', message: view.error } : null);
+  const activeBanner: BannerState | null =
+    isSessionExpired ||
+    (hostedState?.conflict && rawActiveBanner?.message === hostedState.conflict.message) ||
+    (hostedState &&
+      hostedState.unsupported.length > 0 &&
+      rawActiveBanner?.message === hostedState.unsupported[0])
+      ? null
+      : rawActiveBanner;
   const tickerNumericMs = Number(tickerMinStep.trim());
   const tickerBelowFloor =
     tickerMinStep.trim() !== '' && Number.isFinite(tickerNumericMs) && tickerNumericMs < 16;
@@ -2321,22 +2599,42 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
         <div className="topbar-group topbar-group-right">
           {/* Ticker contextual pill */}
           <div
-            className={`ticker-pill ${view?.ticker?.playing ? 'is-playing' : ''}`}
-            aria-label="Simulation ticker controls"
+            className={`ticker-pill ${
+              (hostedMode ? hostedState?.previewPlaying : view?.ticker?.playing) ? 'is-playing' : ''
+            }`}
+            aria-label={hostedMode ? 'Local playback preview controls' : 'Simulation ticker controls'}
           >
-            {view?.ticker && (
+            {(hostedMode ? hostedState?.hasPlayableContent : Boolean(view?.ticker)) && (
               <>
                 <button
                   type="button"
                   className="ticker-pill-btn"
                   onClick={handleToggleTickerPlay}
-                  disabled={!canMutate}
-                  title={view.ticker.playing ? 'Pause ticker' : 'Play ticker'}
-                  aria-label={view.ticker.playing ? 'Pause ticker' : 'Play ticker'}
+                  disabled={
+                    hostedMode ? !view?.ready || busyAction !== null || isSessionExpired : !canMutate
+                  }
+                  title={
+                    hostedMode
+                      ? hostedState?.previewPlaying
+                        ? 'Pause local preview'
+                        : 'Play local preview'
+                      : view?.ticker?.playing
+                        ? 'Pause ticker'
+                        : 'Play ticker'
+                  }
+                  aria-label={
+                    hostedMode
+                      ? hostedState?.previewPlaying
+                        ? 'Pause local preview'
+                        : 'Play local preview'
+                      : view?.ticker?.playing
+                        ? 'Pause ticker'
+                        : 'Play ticker'
+                  }
                 >
-                  {busyAction === 'ticker-toggle' ? (
+                  {busyAction === 'ticker-toggle' || busyAction === 'preview-toggle' ? (
                     <Loader2 size={13} className="spin" />
-                  ) : view.ticker.playing ? (
+                  ) : (hostedMode ? hostedState?.previewPlaying : view?.ticker?.playing) ? (
                     <Pause size={13} />
                   ) : (
                     <Play size={13} />
@@ -2363,7 +2661,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
             type="button"
             className={`btn btn-sm ${view?.paused ? 'btn-warn' : ''}`}
             onClick={handleTogglePause}
-            disabled={!view?.graphId || busyAction !== null}
+            disabled={!view?.graphId || busyAction !== null || isSessionExpired}
             aria-pressed={Boolean(view?.paused)}
             title={view?.paused ? 'Resume agent editing access' : 'Pause agent editing access'}
           >
@@ -2529,6 +2827,213 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
           </div>
         </div>
       </header>
+
+      {/* Hosted replica sync & preview bar */}
+      {hostedMode && (
+        <div className="hosted-bar" role="region" aria-label="Hosted graph sync controls">
+          <div className="hosted-bar-status">
+            <span className="hosted-bar-label">
+              {view?.live ? 'Cloud live' : 'Cloud cached'}
+              {hostedState?.lastSyncedAt ? ` · Synced ${formatTime(hostedState.lastSyncedAt)}` : ''}
+            </span>
+            {hostedState?.dirty && (
+              <span
+                className={`status-pill ${hostedState.unsupported.length > 0 ? 'is-error' : 'is-warn'}`}
+              >
+                {hostedState.unsupported.length > 0
+                  ? 'Unsupported draft edit'
+                  : hostedState.pendingOpsCount > 0
+                    ? `Unsaved draft · ${hostedState.pendingOpsCount}`
+                    : 'Unsaved draft'}
+              </span>
+            )}
+            {!hostedState?.dirty && hostedState?.hasPlaybackPreview && (
+              <span className="status-pill is-warn">Playback preview</span>
+            )}
+            {hostedState?.committedPlaying && !hostedState.previewPlaying && (
+              <span className="status-pill is-slate">Preview paused</span>
+            )}
+          </div>
+
+          <div className="hosted-bar-actions">
+            {hasDraft && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={handleDiscardDraft}
+                disabled={busyAction !== null || Boolean(hostedState?.saving)}
+              >
+                <RotateCcw size={12} />
+                <span>Discard</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={handleRefreshReplica}
+              disabled={
+                busyAction !== null ||
+                Boolean(hostedState?.saving || hostedState?.refreshing) ||
+                isSessionExpired
+              }
+              title="Refresh from authoritative graph"
+            >
+              <RefreshCw
+                size={12}
+                className={hostedState?.refreshing || busyAction === 'refresh' ? 'spin' : undefined}
+              />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              onClick={handleSaveChanges}
+              disabled={
+                !view?.ready ||
+                !hostedState?.dirty ||
+                (hostedState?.unsupported.length ?? 0) > 0 ||
+                busyAction !== null ||
+                Boolean(hostedState?.saving || hostedState?.refreshing) ||
+                isSessionExpired
+              }
+              title={
+                hostedState?.unsupported.length
+                  ? 'Resolve unsupported edits before saving'
+                  : hostedState?.dirty
+                    ? 'Save semantic diff via batch_mutate'
+                    : 'No unsaved edits'
+              }
+            >
+              {hostedState?.saving || busyAction === 'save' ? (
+                <Loader2 size={12} className="spin" />
+              ) : (
+                <Save size={12} />
+              )}
+              <span>{hostedState?.saving ? 'Saving…' : 'Save changes'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => void handleSignOut()}
+              disabled={signingOut}
+              title="Sign out"
+            >
+              {signingOut ? <Loader2 size={12} className="spin" /> : <LogOut size={12} />}
+              <span className="label-desktop">Sign out</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Hosted session-expired strip (preserves visible draft) */}
+      {isSessionExpired && (
+        <div className="workspace-banner is-warn" role="alert">
+          <div className="workspace-banner-main">
+            <AlertCircle size={14} aria-hidden="true" />
+            <span className="workspace-banner-msg">
+              {hasDraft
+                ? 'Your session expired. Your unsaved draft is still visible—sign in again to save or refresh.'
+                : 'Your session expired. Sign in again to continue.'}
+            </span>
+          </div>
+          <button type="button" className="btn btn-primary btn-xs" onClick={handleSignIn}>
+            Sign in
+          </button>
+        </div>
+      )}
+
+      {/* Hosted revision-conflict panel (never silently overwrites) */}
+      {hostedMode && hostedState?.conflict && !isSessionExpired && (
+        <div className="hosted-conflict-panel" role="alert">
+          <div className="hosted-conflict-body">
+            <div className="hosted-conflict-title">
+              <AlertCircle size={14} aria-hidden="true" />
+              <span>{hostedState.conflict.message}</span>
+            </div>
+            {(hostedState.conflict.serverChanges.length > 0 ||
+              hostedState.conflict.draftChanges.length > 0 ||
+              hostedState.conflict.reason) && (
+              <div className="hosted-conflict-details">
+                {hostedState.conflict.serverChanges.length > 0 && (
+                  <span>Server: {hostedState.conflict.serverChanges.slice(0, 3).join(' · ')}</span>
+                )}
+                {hostedState.conflict.draftChanges.length > 0 && (
+                  <span>Draft: {hostedState.conflict.draftChanges.slice(0, 3).join(' · ')}</span>
+                )}
+                {!hostedState.conflict.canRebase && hostedState.conflict.reason && (
+                  <span>{hostedState.conflict.reason}</span>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="hosted-conflict-actions">
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => hostedHandleRef.current?.dismissConflict()}
+            >
+              Keep draft
+            </button>
+            {hostedState.conflict.canRebase && hostedState.conflict.latestRevision !== null && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => void hostedHandleRef.current?.resolveConflictRebase()}
+              >
+                Rebase onto r{hostedState.conflict.latestRevision}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-warn btn-xs"
+              onClick={() => void hostedHandleRef.current?.resolveConflictDiscard()}
+            >
+              Discard &amp; load{' '}
+              {hostedState.conflict.latestRevision !== null
+                ? `r${hostedState.conflict.latestRevision}`
+                : 'latest'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Hosted unsupported draft edits warning */}
+      {hostedMode && hostedState && hostedState.unsupported.length > 0 && !isSessionExpired && (
+        <div className="workspace-banner is-error" role="alert">
+          <div className="workspace-banner-main">
+            <AlertCircle size={14} aria-hidden="true" />
+            <span className="workspace-banner-msg">
+              Cannot save: {hostedState.unsupported.slice(0, 2).join(' · ')}
+              {hostedState.unsupported.length > 2
+                ? ` (+${hostedState.unsupported.length - 2} more)`
+                : ''}
+            </span>
+          </div>
+          <button type="button" className="btn btn-xs" onClick={handleDiscardDraft}>
+            Discard
+          </button>
+        </div>
+      )}
+
+      {/* Confirm discarding unsaved draft on Refresh */}
+      {hostedMode && confirmDiscardRefresh && hasDraft && (
+        <div className="workspace-banner is-warn" role="alertdialog" aria-label="Discard unsaved draft?">
+          <div className="workspace-banner-main">
+            <AlertCircle size={14} aria-hidden="true" />
+            <span className="workspace-banner-msg">
+              Discard your unsaved draft and refresh from the server?
+            </span>
+          </div>
+          <div className="hosted-inline-actions">
+            <button type="button" className="btn btn-xs" onClick={() => setConfirmDiscardRefresh(false)}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-warn btn-xs" onClick={handleConfirmDiscardRefresh}>
+              Discard &amp; refresh
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Slim contextual banner (only visible on error or validation check) */}
       {activeBanner && (
@@ -2723,12 +3228,56 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
             </div>
           )}
 
-          {!mountError && !view && (
+          {!mountError && !view?.ready && isSessionExpired && (
+            <div className="calc-overlay" role="alert">
+              <div className="calc-overlay-card">
+                <AlertCircle size={22} style={{ color: 'var(--warn)' }} aria-hidden="true" />
+                <h2 className="calc-overlay-title">Session expired</h2>
+                <p className="calc-overlay-text">Sign in again to view and edit this graph.</p>
+                <div className="calc-overlay-actions">
+                  <a href="/" className="btn">
+                    <Home size={13} />
+                    <span>Dashboard</span>
+                  </a>
+                  <button type="button" className="btn btn-primary" onClick={handleSignIn}>
+                    <span>Sign in</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!mountError && !view && !isSessionExpired && (
             <div className="calc-overlay" role="status" aria-live="polite">
               <div className="calc-overlay-card">
                 <Loader2 size={20} className="spin" style={{ color: 'var(--teal)' }} />
                 <h2 className="calc-overlay-title">Connecting to workspace</h2>
                 <p className="calc-overlay-text mono">{activeGraphId}</p>
+              </div>
+            </div>
+          )}
+
+          {hostedMode && !mountError && !isSessionExpired && view && !view.ready && view.error && (
+            <div className="calc-overlay" role="alert">
+              <div className="calc-overlay-card">
+                <AlertCircle size={22} style={{ color: 'var(--danger)' }} aria-hidden="true" />
+                <h2 className="calc-overlay-title">Could not load graph</h2>
+                <p className="calc-overlay-text">{view.error}</p>
+                <div className="calc-overlay-actions">
+                  <a href="/" className="btn">
+                    <Home size={13} />
+                    <span>Dashboard</span>
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void hostedHandleRef.current?.refresh({ forceDiscardDraft: true })}
+                    disabled={Boolean(hostedState?.refreshing)}
+                  >
+                    <RefreshCw size={13} className={hostedState?.refreshing ? 'spin' : undefined} />
+                    <span>Retry</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -2787,6 +3336,12 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
                       {orderedActivity.length}
                     </span>
                   </div>
+
+                  {hostedMode && (
+                    <div className="field-hint">
+                      Local actions in this view. Remote edits appear after Refresh.
+                    </div>
+                  )}
 
                   {orderedActivity.length === 0 ? (
                     <div className="panel-empty">No activity recorded yet.</div>
@@ -3063,6 +3618,12 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
                     </span>
                   </div>
 
+                  {hostedMode && (
+                    <div className="field-hint">
+                      Apply commits to the cloud graph. Topbar play/pause runs a local preview only.
+                    </div>
+                  )}
+
                   <div className="field">
                     <label htmlFor="ticker-handler" className="field-label">
                       Action handler (LaTeX)
@@ -3167,7 +3728,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
                   type="button"
                   className="btn btn-xs"
                   onClick={handleTogglePause}
-                  disabled={!view?.graphId || busyAction !== null}
+                  disabled={!view?.graphId || busyAction !== null || isSessionExpired}
                 >
                   {view?.paused ? <Shield size={11} /> : <ShieldOff size={11} />}
                   <span>{view?.paused ? 'Resume' : 'Pause'}</span>

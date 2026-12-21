@@ -18,7 +18,8 @@ import {
 } from './workspace.js';
 
 const VALID_COMMANDS = new Set(['mcp', 'start', 'open', 'status', 'stop', 'daemon']);
-const USAGE = 'Usage: desmos-mcp [mcp | start | open | status | stop | daemon] [--version | --help]';
+const USAGE =
+  'Usage: desmos-mcp [mcp | start | open | status | stop | daemon | serve [--port PORT]] [--version | --help]';
 
 function formatHelp(version: string): string {
   return [
@@ -38,6 +39,7 @@ function formatHelp(version: string): string {
     '  status   Show workspace status (URL, PID, headless mode)',
     '  stop     Stop the workspace daemon (saved graphs stay on disk)',
     '  daemon   Run the workspace daemon in the foreground with logs on stderr',
+    '  serve [--port 3000]  Streamable HTTP gateway (temporary loopback unless configured for hosting)',
     '',
     'Environment:',
     '  DESMOS_WORKSPACE  Workspace directory (default: ~/.desmos-mcp)',
@@ -149,13 +151,21 @@ async function main(argv: string[]) {
   }
   if (
     (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) ||
-    (argv.length === 2 && VALID_COMMANDS.has(argv[0]) && (argv[1] === '--help' || argv[1] === '-h'))
+    (argv.length === 2 &&
+      (VALID_COMMANDS.has(argv[0]) || argv[0] === 'serve') &&
+      (argv[1] === '--help' || argv[1] === '-h'))
   ) {
     console.log(formatHelp(packageVersion()));
     return;
   }
 
   const command = argv[0] ?? 'mcp';
+  if (command === 'serve') {
+    validateNodeVersion();
+    const { serve } = await import('./remote.js');
+    await serve(argv.slice(1));
+    return;
+  }
   if (argv.length > 1 || !VALID_COMMANDS.has(command)) {
     console.error(USAGE);
     process.exitCode = 1;
@@ -210,9 +220,9 @@ async function main(argv: string[]) {
   }
   if (command === 'mcp') {
     const { serveStdio } = await import('@modelcontextprotocol/server/stdio');
-    const { createServer } = await import('./server.js');
+    const { createMCPServer } = await import('./server.js');
     await serveStdio(() =>
-      createServer((name, args) => dispatchOverDaemon(config, clientVersion, name, args)),
+      createMCPServer((name, args) => dispatchOverDaemon(config, clientVersion, name, args)),
     );
     return;
   }
