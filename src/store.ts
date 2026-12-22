@@ -35,9 +35,11 @@ export type Result = Record<string, unknown>;
 type Op = { graphId: string; actor: string; key: string; hash: string };
 const MAX_HISTORY = 100;
 const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
-const SQLITE_BUSY_TIMEOUT_MS = 5000;
+const SQLITE_BUSY_TIMEOUT_MS = 250;
 const SQLITE_RETRY_DELAY_MS = 10;
-const SQLITE_MAX_RETRIES = 50;
+const SQLITE_MAX_RETRIES = 4;
+const SQLITE_RETRY_BUDGET_MS = 1000;
+export const TERMINAL_RECEIPT_RESERVE_BYTES = 320;
 const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK = constants.O_NONBLOCK ?? 0;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -55,6 +57,87 @@ const opBytes = (op: Op, resultJson?: string) =>
   byteLength(op.key) +
   byteLength(op.hash) +
   (resultJson === undefined ? 0 : byteLength(resultJson));
+function isTerminalReceipt(result: Result): boolean {
+  return result.status === 'error' || result.status === 'rolled_back';
+}
+function truncateToJsonBytes(
+  base: Record<string, unknown>,
+  message: string,
+  maxBytes: number,
+): { value: Result; json: string; bytes: number } | null {
+  const emptyCandidate: Result = { ...base, message: '' };
+  const emptyJson = JSON.stringify(emptyCandidate);
+  const emptyBytes = byteLength(emptyJson);
+  if (emptyBytes > maxBytes) return null;
+  const fullCandidate: Result = { ...base, message };
+  const fullJson = JSON.stringify(fullCandidate);
+  const fullBytes = byteLength(fullJson);
+  if (fullBytes <= maxBytes) return { value: fullCandidate, json: fullJson, bytes: fullBytes };
+  let lo = 0;
+  let hi = message.length;
+  let best = '';
+  let bestJson = emptyJson;
+  let bestBytes = emptyBytes;
+  while (lo <= hi) {
+    let mid = (lo + hi) >> 1;
+    if (mid > 0 && mid < message.length) {
+      const code = message.charCodeAt(mid - 1);
+      if (code >= 0xd800 && code <= 0xdbff) mid--;
+    }
+    const prefix = message.slice(0, mid);
+    const candidate = JSON.stringify({ ...base, message: prefix });
+    const size = byteLength(candidate);
+    if (size <= maxBytes) {
+      best = prefix;
+      bestJson = candidate;
+      bestBytes = size;
+      if (mid === hi) break;
+      lo = Math.max(mid + 1, lo + 1);
+    } else {
+      if (mid === 0) break;
+      hi = mid - 1;
+    }
+  }
+  return { value: { ...base, message: best }, json: bestJson, bytes: bestBytes };
+}
+function compactTerminalReceipt(
+  result: Result,
+  maxBytes = TERMINAL_RECEIPT_RESERVE_BYTES,
+): { value: Result; json: string; bytes: number } {
+  const status = result.status === 'rolled_back' ? 'rolled_back' : 'error';
+  const code =
+    typeof result.code === 'string' && result.code.length > 0
+      ? result.code.slice(0, 60)
+      : 'PERSISTENCE_ERROR';
+  const rawMessage =
+    typeof result.message === 'string'
+      ? result.message
+      : status === 'rolled_back'
+        ? 'New expression errors. Restored the prior graph.'
+        : 'Operation failed.';
+  const message =
+    status === 'rolled_back'
+      ? `${rawMessage.slice(0, 120)} (Diagnostics omitted.)`
+      : rawMessage.slice(0, 160);
+  const fullMeta: Record<string, unknown> = {};
+  if (typeof result.graphId === 'string') fullMeta.graphId = result.graphId;
+  if (
+    typeof result.revision === 'number' &&
+    Number.isSafeInteger(result.revision) &&
+    result.revision >= 0
+  )
+    fullMeta.revision = result.revision;
+  fullMeta.status = status;
+  fullMeta.code = code;
+
+  const withMeta = truncateToJsonBytes(fullMeta, message, maxBytes);
+  if (withMeta) return withMeta;
+  const withoutMeta = truncateToJsonBytes({ status, code }, message, maxBytes);
+  if (withoutMeta) return withoutMeta;
+  const fallback: Result = { status, code: 'PERSISTENCE_ERROR', message: 'Operation failed.' };
+  const fallbackJson = JSON.stringify(fallback);
+  return { value: fallback, json: fallbackJson, bytes: byteLength(fallbackJson) };
+}
 const errno = (err: unknown) => (err as NodeJS.ErrnoException).code;
 const safely = (fn: () => void) => {
   try {
@@ -93,12 +176,14 @@ function isSqliteBusy(err: unknown): boolean {
   );
 }
 function retryOnBusy<T>(fn: () => T): T {
+  const deadline = performance.now() + SQLITE_RETRY_BUDGET_MS;
   for (let attempt = 0; ; attempt++) {
     try {
       return fn();
     } catch (err) {
-      if (!isSqliteBusy(err) || attempt >= SQLITE_MAX_RETRIES) throw err;
-      Atomics.wait(WAIT_BUFFER, 0, 0, SQLITE_RETRY_DELAY_MS);
+      const remaining = deadline - performance.now();
+      if (!isSqliteBusy(err) || attempt >= SQLITE_MAX_RETRIES || remaining <= 0) throw err;
+      Atomics.wait(WAIT_BUFFER, 0, 0, Math.min(SQLITE_RETRY_DELAY_MS, Math.ceil(remaining)));
     }
   }
 }
@@ -789,7 +874,7 @@ export class Store {
         .run(op.graphId, op.actor, op.key, op.hash);
       return;
     }
-    const bytes = opBytes(op);
+    const bytes = opBytes(op) + TERMINAL_RECEIPT_RESERVE_BYTES;
     this.transaction(() => {
       this.assertOwnedGraph(op.graphId);
       this.assertByteBudget(bytes);
@@ -800,13 +885,14 @@ export class Store {
         .run(this.projectId, op.graphId, op.actor, op.key, op.hash, bytes);
     });
   }
-  finish(op: Op, result: Result) {
+  finish(op: Op, result: Result): Result {
     const resultJson = JSON.stringify(result);
     if (!this.remote) {
       this.updateOperation(op, resultJson, 0);
-      return;
+      return result;
     }
     const bytes = opBytes(op, resultJson);
+    let stored = result;
     this.transaction(() => {
       const existing = this.db
         .prepare('SELECT bytes FROM operations WHERE project_id=? AND graphId=? AND actor=? AND key=?')
@@ -815,9 +901,22 @@ export class Store {
         this.assertOwnedGraph(op.graphId);
         return;
       }
-      this.assertByteBudget(bytes - Number(existing.bytes));
+      const existingBytes = Number(existing.bytes);
+      const delta = bytes - existingBytes;
+      if (this.quota && delta > 0 && delta > this.quota.maxBytes - this.usedBytes()) {
+        if (!isTerminalReceipt(result)) {
+          throw new Fault('QUOTA_EXCEEDED', 'Workspace storage byte budget exceeded');
+        }
+        const compact = compactTerminalReceipt(result);
+        const compactBytes = opBytes(op, compact.json);
+        this.assertByteBudget(compactBytes - existingBytes);
+        this.updateOperation(op, compact.json, compactBytes);
+        stored = compact.value;
+        return;
+      }
       this.updateOperation(op, resultJson, bytes);
     });
+    return stored;
   }
   snapshots(id: string) {
     if (this.remote) {

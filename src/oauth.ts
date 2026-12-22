@@ -351,7 +351,7 @@ export class OAuth {
         issuer: this.config.issuer,
         audience: this.config.audience,
         clockTolerance: 0,
-        requiredClaims: ['exp', 'nbf', 'sub'],
+        requiredClaims: ['exp', 'sub'],
       });
       payload = verified.payload;
     } catch {
@@ -365,9 +365,7 @@ export class OAuth {
     if (
       typeof payload.exp !== 'number' ||
       !Number.isFinite(payload.exp) ||
-      typeof payload.nbf !== 'number' ||
-      !Number.isFinite(payload.nbf) ||
-      payload.nbf > payload.exp
+      (payload.nbf !== undefined && (!Number.isFinite(payload.nbf) || payload.nbf > payload.exp))
     ) {
       throw new Error('Invalid access token');
     }
@@ -587,7 +585,8 @@ export class OAuth {
         throw new Error('Invalid ID token claims');
       }
       subject = assertValidSubject(idPayload.sub);
-      scopes = parseScopes(tokens.scope, false);
+      // RFC 6749 §5.1 allows omission when the granted scope equals the request.
+      scopes = parseScopes(tokens.scope === undefined ? LOGIN_SCOPE : tokens.scope, false);
     } catch {
       sendJson(res, 401, { error: 'Authentication failed' }, { 'set-cookie': [clearLogin] });
       return;

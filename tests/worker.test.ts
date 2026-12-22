@@ -464,11 +464,15 @@ test('remote startDaemon validates options, enforces secret cookie and disables 
 });
 
 test('idle eviction checkpoints under queue, ignores animations, protects in-flight work and restores on demand', async (t) => {
+  // Move the idle clock explicitly. Disk I/O and CI scheduling must not consume
+  // any part of the simulated interval between animation frames.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const idleMs = 60_000;
   const dir = tempDir('desmos-idle-');
   const store = new Store(dir);
   const service = new GraphService(store, 'http://127.0.0.1:4317', {
     headlessOnly: true,
-    idleMs: 220,
+    idleMs,
   });
   t.after(() => {
     service.stopIdle();
@@ -498,22 +502,23 @@ test('idle eviction checkpoints under queue, ignores animations, protects in-fli
 
   await service.attach(active);
   // Push animation frame updates before idle deadline; timer must NOT reset.
-  const animStart = Date.now();
   active.frame.spec.expressions.push({ id: 't', type: 'expression', latex: 't=1' });
   active.seq = 1;
   await service.changed(active, 1);
-  let lastAnimAt = animStart;
   for (let i = 2; i <= 4; i++) {
-    await sleep(30);
+    t.mock.timers.tick(10_000);
     active.frame.spec.expressions[0] = { id: 't', type: 'expression', latex: `t=${i}` };
     active.seq = i;
     await service.changed(active, i);
-    lastAnimAt = Date.now();
   }
-  const deadline = animStart + 280;
-  while (!active.disconnected && Date.now() < deadline) await sleep(15);
+  assert.equal(await service.evictIfIdle(graphId), false);
+  t.mock.timers.tick(30_000);
+  assert.equal(
+    await service.evictIfIdle(graphId),
+    true,
+    'animation should not extend the idle deadline',
+  );
   assert.equal(active.disconnected, 'Idle evicted');
-  assert.ok(Date.now() - lastAnimAt < 220, 'Idle timer must not reset on animation updates');
   assert.equal((await service.run('get_graph', { graphId })).live, false);
   // Final animation update was checkpointed before closing.
   const saved = store.get(graphId);
@@ -540,7 +545,9 @@ test('idle eviction checkpoints under queue, ignores animations, protects in-fli
     expectedRevision: saved.revision,
     operations: [{ op: 'set_expression', id: 'k', latex: 'k=7' }],
   });
-  await sleep(270);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(idleMs);
+  assert.equal(await service.evictIfIdle(graphId), false);
   assert.equal(active.disconnected, undefined);
   finishApply();
   const applied = await inFlight;
@@ -559,24 +566,30 @@ test('idle eviction checkpoints under queue, ignores animations, protects in-fli
     });
     return { kind: 'unchanged', eventSequence: active.seq };
   };
+  t.mock.timers.tick(idleMs);
+  const eviction = service.evictIfIdle(graphId);
   await flushStarted;
   const readDuringFlush = service.run('evaluate_math', { graphId, latex: '3+3' });
   finishFlushRead();
   active.onRead = undefined;
+  assert.equal(await eviction, false);
   assert.equal((await readDuringFlush).value, 42);
   assert.equal(active.disconnected, undefined);
 
   // Concurrent command arriving during releaseGraph waits for release to finish before relaunch.
   releaseDone = () => {};
-  await sleep(270);
+  t.mock.timers.tick(idleMs);
+  const releasing = service.evictIfIdle(graphId);
+  await new Promise<void>((resolve) => setImmediate(resolve));
   const relaunchOrder = events.slice();
   events.length = 0;
   assert.ok(relaunchOrder.includes('release:start'));
   const pendingRead = service.run('evaluate_math', { graphId, latex: '2+2' });
-  await sleep(25);
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(events, []);
   releaseDone();
   releaseDone = undefined;
+  assert.equal(await releasing, true);
   assert.equal((await pendingRead).value, 42);
   assert.deepEqual(events, ['release:end', 'open']);
 
@@ -600,8 +613,8 @@ test('idle eviction checkpoints under queue, ignores animations, protects in-fli
   active.onRead = async () => {
     throw new Fault('BRIDGE_TIMEOUT', 'hung');
   };
-  const hangDeadline = Date.now() + 400;
-  while (!active.disconnected && Date.now() < hangDeadline) await sleep(15);
+  t.mock.timers.tick(idleMs);
+  assert.equal(await service.evictIfIdle(graphId), true);
   assert.equal(active.disconnected, 'Idle evicted');
   assert.equal(store.get(graphId).revision, revBeforeHang);
   assert.deepEqual(events, ['release:start', 'release:end']);

@@ -74,7 +74,12 @@ test(
   { timeout: 30000 },
   async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'desmos-edge-'));
-    const config = { ...remoteConfig({ ...settings, DESMOS_REMOTE_DATA_DIR: dir }), port: 0 };
+    const config = {
+      ...remoteConfig({ ...settings, DESMOS_REMOTE_DATA_DIR: dir }),
+      port: 0,
+      prewarm: false,
+      maxWorkspaces: 1,
+    };
     const user = (subject: string) => ({
       issuer: settings.DESMOS_OAUTH_ISSUER,
       subject,
@@ -186,8 +191,23 @@ test(
     assert.deepEqual((await tool(b, 'list_graphs')).graphs, []);
     const saved = await tool(a, 'save_snapshot', { graphId, label: 'private' });
     assert.equal(saved.status, 'applied');
-    assert.equal((await tool(reader, 'save_graph', { graphId, label: 'private' })).code, 'UNAUTHORIZED');
-    assert.equal((await tool(reader, 'create_session')).code, 'UNAUTHORIZED');
+    assert.equal((await tool(reader, 'get_graph', { graphId })).title, 'PrivateA');
+    for (const name of ['save_graph', 'create_session', 'delete_graph']) {
+      const denied = await route(
+        '/mcp',
+        {
+          authorization: 'Bearer reader',
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        { jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name, arguments: { graphId } } },
+      );
+      assert.equal(denied.status, 403);
+      assert.match(
+        denied.headers.get('www-authenticate')!,
+        name === 'delete_graph' ? /graphs:delete/ : /graphs:write/,
+      );
+    }
     for (const [name, args] of Object.entries({
       get_graph: {},
       list_revisions: {},
@@ -214,6 +234,10 @@ test(
     const pause = { name: 'pause_access', args: { graphId, paused: true } };
     assert.equal((await route('/api', web, pause)).status, 403);
     assert.equal((await route('/api', { ...web, 'x-csrf-token': 'csrf-a' }, pause)).status, 200);
+    assert.equal(
+      (await tool(a, 'save_snapshot', { graphId, label: 'after-pause' })).code,
+      'UNAUTHORIZED',
+    );
     assert.equal(
       (await tool(a, 'delete_graph', { graphId, expectedRevision: 0, confirm: true })).code,
       'UNAUTHORIZED',

@@ -1,7 +1,16 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -128,13 +137,24 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
         !(path === '/mcp' && config.allowedOrigins.includes(req.headers.origin))
       )
         return reject(res, 403, 'Origin denied');
-      if (req.method === 'GET' && (path === '/health/live' || path === '/health/ready'))
-        return json(res, 200, { status: 'ok' });
-      if (
-        active >= config.concurrency ||
-        !rates.admit('ip:' + req.socket.remoteAddress, Math.max(120, config.rpm * config.maxWorkspaces))
-      )
-        return rejectRate();
+      if (req.method === 'GET' && path === '/health/live') return json(res, 200, { status: 'ok' });
+      if (req.method === 'GET' && path === '/health/ready') {
+        try {
+          accessSync(directory, constants.R_OK | constants.W_OK);
+          if (active >= config.concurrency) return reject(res, 503, 'Busy');
+          return json(res, 200, { status: 'ok' });
+        } catch {
+          return reject(res, 503, 'Unavailable');
+        }
+      }
+      if (active >= config.concurrency) return rejectRate();
+      // The peer may be a reverse proxy. Never trust caller-supplied forwarding
+      // headers or let authenticated traffic spend the anonymous login budget.
+      const anonymous = () =>
+        rates.admit(
+          'anonymous:' + req.socket.remoteAddress,
+          Math.max(120, config.rpm * config.maxWorkspaces),
+        );
       if (Number(req.headers['content-length']) > MAX_BYTES)
         return reject(res, 413, 'Request too large');
       active++;
@@ -144,8 +164,8 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
         if (!res.headersSent) reject(res, 504, 'Request timed out. Check graph state before retrying.');
         else res.destroy();
       }, config.deadline);
-      res.once('close', () => {
-        controller.abort();
+      res.once('close', () => controller.abort());
+      const finish = () => {
         clearTimeout(timer);
         active--;
         if (!config.dev)
@@ -158,7 +178,7 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
               workers: tenants.size,
             }),
           );
-      });
+      };
       const handle = async () => {
         const method = req.method;
         const signal = controller.signal;
@@ -167,6 +187,7 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
           method === 'GET' &&
           (path === metadataPath || path === '/.well-known/oauth-protected-resource')
         ) {
+          if (!anonymous()) return rejectRate();
           return json(res, 200, {
             resource: origin + '/mcp',
             authorization_servers: [config.auth.issuer],
@@ -185,6 +206,8 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
               if (!bearer) throw new Error();
               user = await auth.verify(bearer[1]);
             } catch {
+              if (signal.aborted) return;
+              if (!anonymous()) return rejectRate();
               res.setHeader('WWW-Authenticate', challenge + (bearer ? ', error="invalid_token"' : ''));
               return reject(res, 401, 'Valid access token required');
             }
@@ -197,9 +220,17 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
             }
           } else user = devSession.principal;
           if (!admit(user)) return rejectRate();
-          return handleMcp(req, res, tenants.dispatch(user, 'mcp', signal), signal);
+          return handleMcp(
+            req,
+            res,
+            tenants.dispatch(user, 'mcp', signal),
+            signal,
+            auth ? { scopes: user.scopes, metadata: origin + metadataPath } : undefined,
+          );
         }
         if (auth && method === 'GET') {
+          if ((path === '/login' || path.startsWith('/auth/callback?')) && !anonymous())
+            return rejectRate();
           if (path === '/login') return auth.login(req, res, '/');
           if (path.startsWith('/auth/callback?')) return auth.callback(req, res);
         }
@@ -209,8 +240,23 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
           return reject(res, 404, 'Not found');
         const session = auth ? auth.session(req) : devSession;
         if (!session) {
+          if (!anonymous()) return rejectRate();
           if (page && auth) return auth.login(req, res, path);
           return reject(res, 401, 'Sign in again');
+        }
+        if (path !== '/logout' && !session.principal.scopes.includes('graphs:read'))
+          return reject(res, 403, 'Read scope required');
+        if (page && path !== '/') {
+          if (!admit(session.principal)) return rejectRate();
+          const graph = await tenants.dispatch(
+            session.principal,
+            'user',
+            signal,
+          )('open_graph', { graphId: path.slice('/session/'.length) });
+          if (graph.status === 'error') {
+            if (graph.code === 'GRAPH_BUSY') return rejectRate();
+            return reject(res, 404, 'Graph not found');
+          }
         }
         if (page || asset) {
           const file = page ? 'index.html' : path.slice(1);
@@ -254,10 +300,12 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
         const result = await tenants.dispatch(session.principal, 'user', signal)(input.name, input.args);
         return json(res, result.code === 'UNAUTHORIZED' ? 403 : 200, result);
       };
-      void handle().catch(() => {
-        if (!res.headersSent) reject(res, 400, 'Request could not be completed');
-        else res.destroy();
-      });
+      void handle()
+        .catch(() => {
+          if (!res.headersSent) reject(res, 400, 'Request could not be completed');
+          else res.destroy();
+        })
+        .finally(finish);
     },
   );
   server.maxConnections = 128;

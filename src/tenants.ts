@@ -75,13 +75,23 @@ export class Tenants {
       if (!slot.users && Date.now() - slot.last >= this.config.idleMs)
         void this.retire(key, slot).catch(() => console.error('Workspace cleanup failed'));
   }
-  private acquire(user: Principal) {
+  private async acquire(user: Principal, signal: AbortSignal): Promise<Slot> {
+    signal.throwIfAborted();
     if (this.closed) throw new Fault('GRAPH_BUSY', 'Service is draining');
+    if (this.active >= this.config.concurrency)
+      throw new Fault('GRAPH_BUSY', 'Workspace busy. Retry later.');
     const key = identity(user, this.config.project);
     let slot = this.workers.get(key);
     if (!slot) {
-      if (this.workers.size >= this.config.maxWorkspaces)
-        throw new Fault('GRAPH_BUSY', 'Workspace limit reached. Retry later.');
+      if (this.workers.size >= this.config.maxWorkspaces) {
+        const oldest = [...this.workers]
+          .filter(([, entry]) => entry.users === 0 && !entry.closing)
+          .sort((a, b) => a[1].last - b[1].last)[0];
+        if (!oldest) throw new Fault('GRAPH_BUSY', 'Workspace limit reached. Retry later.');
+        await this.retire(...oldest);
+        // Re-evaluate capacity and identity after the asynchronous checkpoint.
+        return this.acquire(user, signal);
+      }
       slot = { ready: this.startup(user), last: Date.now(), users: 0 };
       this.workers.set(key, slot);
       slot.ready.catch(() => {
@@ -127,10 +137,32 @@ export class Tenants {
             ).parse(input)
           : parseTool(name, input);
         signal.throwIfAborted();
-        slot = this.acquire(user);
+        slot = await this.acquire(user, signal);
         const { service } = await slot.ready;
         signal.throwIfAborted();
-        const result = await service.run(name, args, actor);
+        const result = await service.run(name, args, actor, signal);
+        if (
+          this.config.prewarm &&
+          ['create_graph', 'create_session', 'import_graph'].includes(name) &&
+          result.status === 'applied' &&
+          typeof result.graphId === 'string' &&
+          !signal.aborted
+        ) {
+          const validation = await service.run(
+            'validate_graph',
+            { graphId: result.graphId },
+            actor,
+            signal,
+          );
+          if (validation.status === 'ok') return this.external({ ...validation, status: 'applied' });
+          // The graph is already durable. A cold browser failure must not
+          // encourage an agent to retry creation and duplicate the graph.
+          return this.external({
+            ...result,
+            live: false,
+            calculatorError: validation.code ?? 'SESSION_NOT_READY',
+          });
+        }
         return this.external(result);
       } catch (err) {
         return failure(err);

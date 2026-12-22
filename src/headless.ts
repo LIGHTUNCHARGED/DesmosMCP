@@ -13,6 +13,7 @@ const ASSET_PATH_RE = /^\/assets\/[\w.-]+\.(css|js)$/;
 const SESSION_PATH_RE = /^\/session\/[a-f0-9-]{36}$/;
 
 type LaunchArgs = {
+  env?: Record<string, string>;
   channel?: string;
   headless: true;
   chromiumSandbox?: boolean;
@@ -185,7 +186,26 @@ export class Headless {
           channel,
           headless: true,
           timeout: this.launchTimeoutMs,
-          ...(this.sandbox ? { chromiumSandbox: true } : {}),
+          ...(this.sandbox
+            ? {
+                chromiumSandbox: true,
+                env: Object.fromEntries(
+                  [
+                    'PATH',
+                    'HOME',
+                    'USER',
+                    'LANG',
+                    'TMP',
+                    'TEMP',
+                    'TMPDIR',
+                    'SystemRoot',
+                    'USERPROFILE',
+                    'LOCALAPPDATA',
+                    'XDG_RUNTIME_DIR',
+                  ].flatMap((k) => (process.env[k] === undefined ? [] : [[k, process.env[k]]])),
+                ),
+              }
+            : {}),
         };
         return await launchFn(launchArgs);
       } catch {

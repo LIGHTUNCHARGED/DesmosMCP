@@ -583,24 +583,55 @@ export class GraphService {
     this.pendingChanges.set(id, pending);
     return pending.promise;
   }
+  private announceSafe(g: Graph, actor: string, action: string, status = 'applied') {
+    try {
+      this.announce(g, actor, action, status);
+    } catch {
+      /* Preserve commit outcome and teardown. */
+    }
+  }
+  private tryFinish(
+    op: Parameters<Store['finish']>[0] | undefined,
+    result: Result,
+  ): { ok: true; result: Result } | { ok: false } {
+    if (!op) return { ok: true, result };
+    try {
+      return { ok: true, result: this.store.finish(op, result) };
+    } catch {
+      return { ok: false };
+    }
+  }
+  private async teardownAdapter(id: string, a: Adapter, reason: string) {
+    const wasCurrent = this.sessions.get(id)?.adapter === a;
+    this.detach(a);
+    try {
+      a.disconnect(reason);
+    } catch {
+      /* Preserve primary outcome and still release headless slot. */
+    }
+    if (wasCurrent && (this.headlessOnly || a.hello.kind === 'headless') && this.releaseGraph) {
+      await this.releaseWithTracking(id).catch(() => {});
+    }
+  }
   private async flush(g: Graph, s: Attachment) {
     const reply = await this.send(s.adapter, { method: 'read' });
     if (reply.kind === 'unchanged' && reply.eventSequence === s.sequence) return g;
     const state = expectState(reply, g.spec.id);
     if (state.eventSequence < s.sequence) throw new Fault('REVISION_CONFLICT', 'Stale change event');
     if (state.eventSequence === s.sequence) return { ...g, ...state.frame };
+    const actor = this.headlessOnly ? 'calculator' : 'user';
     if (
       !isDeepStrictEqual(g.spec, state.frame.spec) ||
       !isDeepStrictEqual(g.nativeState, state.frame.nativeState)
     ) {
       g = this.store.next(g, state.frame, 'edit');
-      this.store.commit(g, 'user', 'edit');
+      this.store.commit(g, actor, 'edit');
     } else if (!isDeepStrictEqual(g.analysis, state.frame.analysis)) {
       g.analysis = state.frame.analysis;
       this.store.checkpoint(g);
     }
     s.sequence = state.eventSequence;
-    this.announce(g, 'user', 'edit');
+    this.announce(g, actor, 'edit');
     return g;
   }
   private precheckBeforeHeadless(id: string, graph: Graph, name: string, args: Result, actor: string) {
@@ -641,11 +672,12 @@ export class GraphService {
     }
     return undefined;
   }
-  async run(name: string, args: Result, actor = 'mcp'): Promise<Result> {
+  async run(name: string, args: Result, actor = 'mcp', signal?: AbortSignal): Promise<Result> {
     const rawId = args.graphId;
     const validId = typeof rawId === 'string' && ExpressionId.safeParse(rawId).success;
     const id = validId ? rawId : '';
     try {
+      if (signal?.aborted) throw new Fault('REQUEST_CANCELLED', 'Request cancelled before execution');
       if (name === 'list_graphs')
         return {
           status: 'ok',
@@ -698,7 +730,7 @@ export class GraphService {
             else this.launchWaiters.set(id, next);
           }
         }
-        return await this.serial(id, () => this.execute(id, name, args, actor), bypassLimit);
+        return await this.serial(id, () => this.execute(id, name, args, actor, signal), bypassLimit);
       } finally {
         this.trackActive(id, -1);
       }
@@ -718,7 +750,14 @@ export class GraphService {
       return { graphId: id, adapterId: null, expressionAnalysis: {} };
     }
   }
-  private async execute(id: string, name: string, args: Result, actor: string): Promise<Result> {
+  private async execute(
+    id: string,
+    name: string,
+    args: Result,
+    actor: string,
+    signal?: AbortSignal,
+  ): Promise<Result> {
+    if (signal?.aborted) throw new Fault('REQUEST_CANCELLED', 'Request cancelled in queue');
     let g = this.store.get(id);
     const s = this.sessions.get(id);
     const isWrite = writes.has(name);
@@ -726,7 +765,7 @@ export class GraphService {
     if (deleting && args.confirm !== true) {
       throw new Fault('INVALID_INPUT', 'Confirm permanent graph deletion first.');
     }
-    if (isWrite || deleting) {
+    if (isWrite || deleting || name === 'save_snapshot' || name === 'save_graph') {
       if (g.paused && actor !== 'user') throw new Fault('UNAUTHORIZED', 'Agent edits are paused');
     }
     const opInfo = isWrite ? buildOp(id, actor, name, args) : undefined;
@@ -742,6 +781,7 @@ export class GraphService {
       return { status: 'applied', ...this.info(g) };
     }
     if (s && name !== 'open_graph') g = await this.flush(g, s);
+    if (signal?.aborted) throw new Fault('REQUEST_CANCELLED', 'Request cancelled before dispatch');
     const info = this.info(g);
     if ((isWrite || deleting) && args.expectedRevision !== g.revision)
       return {
@@ -826,7 +866,9 @@ export class GraphService {
       };
     }
     if (!opInfo) throw new Fault('INVALID_INPUT', 'Unknown operation');
-    const { op } = opInfo;
+    // Unkeyed remote requests cannot be replayed. Don't retain a full receipt
+    // per call forever. The graph revision is still transactionally durable.
+    const op = this.headlessOnly && !opInfo.hasKey ? undefined : opInfo.op;
     let command: Command;
     if (
       ['undo_graph', 'redo_graph', 'restore_revision', 'load_graph', 'restore_snapshot'].includes(name)
@@ -872,11 +914,17 @@ export class GraphService {
         strict: args.validationMode !== 'draft',
       };
     }
-    this.store.begin(op);
+    // After dispatch the calculator may already have applied the command.
+    // Complete reconciliation even if the HTTP client has since disconnected.
+    if (op) this.store.begin(op);
+    let appliedOnAdapter = false;
+    let state: Extract<Reply, { kind: 'state' }>;
+    let next: Graph;
+    let result: Result;
     try {
-      const state = expectState(await this.send(a, command), id);
+      state = expectState(await this.send(a, command), id);
       if (state.rejected) {
-        const result = {
+        const rejectedResult = {
           ...info,
           status: 'rolled_back',
           code: 'EXPRESSION_ERROR',
@@ -884,24 +932,45 @@ export class GraphService {
           rejectedAnalysis: state.rejected,
           diagnostics: errors(state.rejected),
         };
-        this.store.finish(op, result);
-        this.announce(g, actor, name, 'rolled_back');
-        return result;
+        const persisted = this.tryFinish(op, rejectedResult);
+        if (!persisted.ok) {
+          const receiptInfo =
+            this.sessions.get(id)?.adapter === a
+              ? { ...info, live: false, adapterId: null, kind: null, capabilities: [] }
+              : info;
+          this.announceSafe(g, actor, name, 'error');
+          await this.teardownAdapter(id, a, 'Execution uncertain');
+          return {
+            ...receiptInfo,
+            ...failure(
+              new Fault(
+                'EXECUTION_UNCERTAIN',
+                'Read the graph and inspect recovery snapshots before retrying',
+              ),
+            ),
+          };
+        }
+        this.announceSafe(g, actor, name, 'rolled_back');
+        return persisted.result;
       }
-      const next = this.store.next(g, state.frame, name);
-      const result = { ...this.info(next), status: 'applied', previousRevision: g.revision };
+      appliedOnAdapter = true;
+      next = this.store.next(g, state.frame, name);
+      result = { ...this.info(next), status: 'applied', previousRevision: g.revision };
       this.store.commit(next, actor, name, op, result);
-      s.sequence = state.eventSequence;
-      this.announce(next, actor, name);
-      return result;
     } catch (err) {
-      const uncertain =
+      const isUncertain =
         !(err instanceof Fault) ||
-        ['BRIDGE_TIMEOUT', 'EXECUTION_UNCERTAIN', 'DISCONNECTED'].includes(err.code);
-      const result = {
-        ...info,
+        (!appliedOnAdapter &&
+          ['BRIDGE_TIMEOUT', 'EXECUTION_UNCERTAIN', 'DISCONNECTED'].includes(err.code));
+      const shouldTeardown = isUncertain || appliedOnAdapter;
+      const receiptInfo =
+        shouldTeardown && this.sessions.get(id)?.adapter === a
+          ? { ...info, live: false, adapterId: null, kind: null, capabilities: [] }
+          : info;
+      const errorResult = {
+        ...receiptInfo,
         ...failure(
-          uncertain
+          isUncertain
             ? new Fault(
                 'EXECUTION_UNCERTAIN',
                 'Read the graph and inspect recovery snapshots before retrying',
@@ -909,17 +978,15 @@ export class GraphService {
             : err,
         ),
       };
-      this.store.finish(op, result);
-      this.announce(g, actor, name, 'error');
-      if (uncertain) {
-        const wasCurrent = this.sessions.get(id)?.adapter === a;
-        this.detach(a);
-        a.disconnect('Execution uncertain');
-        if (wasCurrent && this.headlessOnly && this.releaseGraph) {
-          await this.releaseWithTracking(id).catch(() => {});
-        }
+      const persisted = this.tryFinish(op, errorResult);
+      this.announceSafe(g, actor, name, 'error');
+      if (shouldTeardown) {
+        await this.teardownAdapter(id, a, isUncertain ? 'Execution uncertain' : 'Commit failed');
       }
-      return result;
+      return persisted.ok ? persisted.result : errorResult;
     }
+    s.sequence = state.eventSequence;
+    this.announceSafe(next, actor, name);
+    return result;
   }
 }

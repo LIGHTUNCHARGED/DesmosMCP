@@ -17,7 +17,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, it } from 'node:test';
 import { z } from 'zod/v4';
 import { Frame } from '../src/protocol.js';
-import { portable, Store, StorePrincipal } from '../src/store.js';
+import { portable, Store, StorePrincipal, TERMINAL_RECEIPT_RESERVE_BYTES } from '../src/store.js';
 
 const tempDirs: string[] = [];
 
@@ -782,5 +782,249 @@ describe('Store remote ownership and isolation', () => {
     writeFileSync(join(rootDir, 'remote-graphs'), 'not a dir', 'utf8');
     assert.throws(() => new Store(rootDir, makePrincipal()), { code: 'PERSISTENCE_ERROR' });
     assert.equal(existsSync(join(rootDir, 'remote.sqlite')), false);
+  });
+
+  it('reserves terminal error receipt headroom on remote begin and compacts oversized terminal receipts', () => {
+    const dir = makeTempDir();
+    const base = makeFrame(randomUUID(), 'Headroom', 'a=1');
+    const baseBytes = frameBytes(base);
+    const op = { graphId: base.spec.id, actor: 'mcp', key: 'k1', hash: 'h'.repeat(64) };
+    const opBaseBytes = Buffer.byteLength(op.actor + op.key + op.hash, 'utf8');
+    const exactBudget = baseBytes + opBaseBytes + TERMINAL_RECEIPT_RESERVE_BYTES;
+    const shortBudget = exactBudget - 1;
+
+    const tooTight = new Store(
+      dir,
+      makePrincipal({ subject: 'tight', project: 'p1', maxGraphs: 2, maxBytes: shortBudget }),
+    );
+    try {
+      tooTight.create(base, 'mcp');
+      assert.throws(() => tooTight.begin(op), { code: 'QUOTA_EXCEEDED' });
+      assert.equal(tooTight.replay(op), undefined);
+    } finally {
+      tooTight.close();
+    }
+
+    const s = new Store(
+      dir,
+      makePrincipal({ subject: 'exact', project: 'p1', maxGraphs: 2, maxBytes: exactBudget }),
+    );
+    try {
+      const g = s.create(base, 'mcp');
+      s.begin(op);
+
+      // Reserved bytes are counted in SQLite so another write cannot steal them.
+      assert.throws(() => s.begin({ graphId: g.spec.id, actor: 'mcp', key: 'k2', hash: 'h' }), {
+        code: 'QUOTA_EXCEEDED',
+      });
+      const db = new DatabaseSync(join(dir, 'remote.sqlite'), { readOnly: true });
+      try {
+        const pending = db
+          .prepare('SELECT result, bytes FROM operations WHERE project_id=? AND key=?')
+          .get(s.workspaceId, op.key) as { result: string | null; bytes: number };
+        assert.equal(pending.result, null);
+        assert.equal(pending.bytes, opBaseBytes + TERMINAL_RECEIPT_RESERVE_BYTES);
+      } finally {
+        db.close();
+      }
+
+      // Oversized terminal error receipt compacts within reserved headroom and shrinks bytes.
+      const bigError = {
+        graphId: g.spec.id,
+        revision: 0,
+        status: 'error',
+        code: 'QUOTA_EXCEEDED',
+        message: '💥'.repeat(200),
+        extra: 'x'.repeat(2000),
+      };
+      const stored = s.finish(op, bigError);
+      assert.equal(stored.status, 'error');
+      assert.equal(stored.code, 'QUOTA_EXCEEDED');
+      assert.equal(stored.graphId, g.spec.id);
+      assert.equal(stored.revision, 0);
+      assert.equal('extra' in stored, false);
+      const storedJson = JSON.stringify(stored);
+      const storedBytes = Buffer.byteLength(storedJson, 'utf8');
+      assert.ok(storedBytes <= TERMINAL_RECEIPT_RESERVE_BYTES);
+      // Ensure binary truncation did not produce a lone UTF-16 surrogate.
+      assert.equal(storedJson, Buffer.from(storedJson, 'utf8').toString('utf8'));
+      const msg = String(stored.message);
+      let hasLoneSurrogate = false;
+      for (let i = 0; i < msg.length; i++) {
+        const c = msg.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = msg.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) hasLoneSurrogate = true;
+          else i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          hasLoneSurrogate = true;
+        }
+      }
+      assert.equal(hasLoneSurrogate, false);
+      assert.deepEqual(s.replay(op), stored);
+
+      const aux = new DatabaseSync(join(dir, 'remote.sqlite'), { readOnly: true });
+      try {
+        const row = aux
+          .prepare('SELECT result, bytes FROM operations WHERE project_id=? AND key=?')
+          .get(s.workspaceId, op.key) as { result: string; bytes: number };
+        assert.equal(row.bytes, opBaseBytes + storedBytes);
+      } finally {
+        aux.close();
+      }
+    } finally {
+      s.close();
+    }
+
+    // At 100% quota utilization (after another write consumes all remaining headroom),
+    // compact rollback receipt still fits via the pending op's reserved headroom.
+    const fullDir = makeTempDir();
+    const fillOp = { graphId: base.spec.id, actor: 'mcp', key: 'fill-k', hash: 'h'.repeat(64) };
+    const fillOpBaseBytes = Buffer.byteLength(fillOp.actor + fillOp.key + fillOp.hash, 'utf8');
+    const fillerFrame = makeFrame(randomUUID(), 'Filler', 'b=' + '1'.repeat(600));
+    const sFull = new Store(
+      fullDir,
+      makePrincipal({
+        subject: 'full',
+        project: 'p1',
+        maxGraphs: 2,
+        maxBytes: baseBytes + fillOpBaseBytes + TERMINAL_RECEIPT_RESERVE_BYTES + frameBytes(fillerFrame),
+      }),
+    );
+    try {
+      const gFull = sFull.create(base, 'mcp');
+      sFull.begin(fillOp);
+      sFull.create(fillerFrame, 'mcp');
+      const storedRollback = sFull.finish(fillOp, {
+        graphId: gFull.spec.id,
+        revision: 0,
+        status: 'rolled_back',
+        code: 'EXPRESSION_ERROR',
+        message: 'New expression errors. Restored the prior graph.',
+        diagnostics: [{ id: 'bad', message: 'e'.repeat(1000) }],
+      });
+      assert.equal(storedRollback.status, 'rolled_back');
+      assert.equal(storedRollback.code, 'EXPRESSION_ERROR');
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(storedRollback), 'utf8') <= TERMINAL_RECEIPT_RESERVE_BYTES,
+      );
+      assert.deepEqual(sFull.replay(fillOp), storedRollback);
+    } finally {
+      sFull.close();
+    }
+
+    // Even if maxBytes is lowered to 1 across restart, startup recovery shrinks the reserved row.
+    const loweredDir = makeTempDir();
+    const sBefore = new Store(
+      loweredDir,
+      makePrincipal({ subject: 'lower', project: 'p1', maxGraphs: 2, maxBytes: 100_000 }),
+    );
+    const gLower = sBefore.create(base, 'mcp');
+    const opLower = { graphId: gLower.spec.id, actor: 'mcp', key: 'lower-k', hash: 'h'.repeat(64) };
+    sBefore.begin(opLower);
+    sBefore.close();
+
+    const sAfter = new Store(
+      loweredDir,
+      makePrincipal({ subject: 'lower', project: 'p1', maxGraphs: 2, maxBytes: 1 }),
+    );
+    try {
+      const recovered = sAfter.replay(opLower);
+      assert.equal(recovered?.code, 'EXECUTION_UNCERTAIN');
+      assert.ok(Buffer.byteLength(JSON.stringify(recovered), 'utf8') <= TERMINAL_RECEIPT_RESERVE_BYTES);
+    } finally {
+      sAfter.close();
+    }
+
+    // Pathological unreserved pending row never exceeds maxBytes (no unbounded writes).
+    const unreservedDir = makeTempDir();
+    const sUnreserved = new Store(
+      unreservedDir,
+      makePrincipal({ subject: 'legacy', project: 'p1', maxGraphs: 2, maxBytes: baseBytes + 10 }),
+    );
+    try {
+      const gU = sUnreserved.create(base, 'mcp');
+      const opU = { graphId: gU.spec.id, actor: 'mcp', key: 'k', hash: 'h' };
+      const db = new DatabaseSync(join(unreservedDir, 'remote.sqlite'));
+      try {
+        db.prepare(
+          'INSERT INTO operations(project_id,graphId,actor,key,hash,result,bytes) VALUES(?,?,?,?,?,NULL,?)',
+        ).run(sUnreserved.workspaceId, opU.graphId, opU.actor, opU.key, opU.hash, 5);
+      } finally {
+        db.close();
+      }
+      assert.throws(
+        () =>
+          sUnreserved.finish(opU, {
+            status: 'error',
+            code: 'QUOTA_EXCEEDED',
+            message: 'Too big without reserve',
+          }),
+        { code: 'QUOTA_EXCEEDED' },
+      );
+      assert.throws(() => sUnreserved.replay(opU), { code: 'EXECUTION_UNCERTAIN' });
+    } finally {
+      sUnreserved.close();
+    }
+
+    // Pathological graphId/code still yields a valid bounded compact receipt.
+    const pathDir = makeTempDir();
+    const pathBase = makeFrame('"' + '\\'.repeat(100) + '"', 'Path', 'a=1');
+    const pathOp = { graphId: pathBase.spec.id, actor: 'mcp', key: 'p', hash: 'h' };
+    const sPath = new Store(
+      pathDir,
+      makePrincipal({
+        subject: 'path',
+        project: 'p1',
+        maxGraphs: 2,
+        maxBytes:
+          frameBytes(pathBase) +
+          Buffer.byteLength('mcpp' + 'h', 'utf8') +
+          TERMINAL_RECEIPT_RESERVE_BYTES,
+      }),
+    );
+    try {
+      sPath.create(pathBase, 'mcp');
+      sPath.begin(pathOp);
+      const compactPath = sPath.finish(pathOp, {
+        graphId: pathBase.spec.id,
+        revision: 0,
+        status: 'error',
+        code: '\u0000'.repeat(60),
+        message: 'x'.repeat(500),
+      });
+      assert.equal(compactPath.status, 'error');
+      assert.equal(compactPath.code, 'PERSISTENCE_ERROR');
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(compactPath), 'utf8') <= TERMINAL_RECEIPT_RESERVE_BYTES,
+      );
+    } finally {
+      sPath.close();
+    }
+  });
+
+  it('bounds synchronous SQLITE_BUSY retries well below multi-minute stalls', () => {
+    const dir = makeTempDir();
+    const s = new Store(dir, makePrincipal({ subject: 'busy', project: 'p1' }));
+    const locker = new DatabaseSync(join(dir, 'remote.sqlite'));
+    try {
+      locker.exec('BEGIN IMMEDIATE');
+      const start = performance.now();
+      assert.throws(() => s.create(makeFrame(randomUUID(), 'Blocked'), 'mcp'), /locked|busy/i);
+      const elapsedMs = performance.now() - start;
+      assert.ok(elapsedMs < 5_000, `Expected bounded busy retry, took ${elapsedMs.toFixed(0)}ms`);
+      locker.exec('ROLLBACK');
+
+      const created = s.create(makeFrame(randomUUID(), 'Unblocked'), 'mcp');
+      assert.equal(created.spec.title, 'Unblocked');
+    } finally {
+      try {
+        locker.exec('ROLLBACK');
+      } catch {
+        /* Already rolled back. */
+      }
+      locker.close();
+      s.close();
+    }
   });
 });

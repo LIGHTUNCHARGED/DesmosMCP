@@ -493,6 +493,7 @@ export async function handleMcp(
   res: ServerResponse,
   dispatch: Dispatch,
   signal: AbortSignal,
+  authorization?: { scopes: readonly string[]; metadata: string },
 ): Promise<void> {
   if (typeof dispatch !== 'function') {
     throw new TypeError('handleMcp requires a dispatch function');
@@ -598,6 +599,31 @@ export async function handleMcp(
       request = new Request(url, { method, headers, signal: controller.signal });
     }
 
+    // Advertise step-up scopes to the host before the SDK starts streaming.
+    // Tenant dispatch independently authorizes every operation and resource.
+    if (
+      authorization &&
+      hasParsedBody &&
+      parsedBody &&
+      typeof parsedBody === 'object' &&
+      'method' in parsedBody &&
+      parsedBody.method === 'tools/call' &&
+      'params' in parsedBody &&
+      parsedBody.params &&
+      typeof parsedBody.params === 'object' &&
+      'name' in parsedBody.params &&
+      typeof parsedBody.params.name === 'string'
+    ) {
+      const scope = scopeFor(parsedBody.params.name);
+      if (scope && !authorization.scopes.includes(scope)) {
+        res.setHeader(
+          'WWW-Authenticate',
+          `Bearer resource_metadata="${authorization.metadata}", error="insufficient_scope", scope="graphs:read ${scope}"`,
+        );
+        await sendErrorResponse(res, 403, 'Insufficient scope');
+        return;
+      }
+    }
     handler = createMcpHandler(() => createMCPServer(dispatch), {
       legacy: 'stateless',
       maxRequestBodySize: MAX_REQUEST_BYTES,

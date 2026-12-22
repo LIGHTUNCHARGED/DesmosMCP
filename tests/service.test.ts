@@ -17,7 +17,7 @@ import {
   Reply,
 } from '../src/protocol.js';
 import { GraphService, MAX_QUEUE_DEPTH } from '../src/service.js';
-import { Store } from '../src/store.js';
+import { Store, TERMINAL_RECEIPT_RESERVE_BYTES } from '../src/store.js';
 import { parseTool } from '../src/tools.js';
 import { canonicalJson, DomainError, LIMITS } from '../src/domain.js';
 
@@ -86,6 +86,56 @@ describe('Workspace graph service', () => {
   afterEach(() => {
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+  it('drops a cancelled queued edit without dispatching it to the calculator', async () => {
+    const controller = new AbortController();
+    const original = adapter.request.bind(adapter);
+    adapter.request = async (cmd) => {
+      if (cmd.method === 'read') controller.abort();
+      return original(cmd);
+    };
+    const result = await service.run(
+      'batch_mutate',
+      {
+        graphId: id,
+        expectedRevision: 0,
+        operations: [{ op: 'set_expression', id: 'a', latex: 'a=3' }],
+      },
+      'mcp',
+      controller.signal,
+    );
+    assert.equal(result.code, 'REQUEST_CANCELLED');
+    assert.equal(adapter.mutations, 0);
+    assert.equal(store.get(id).revision, 0);
+  });
+  it('persists unkeyed remote edits without accumulating unusable retry receipts', async () => {
+    const remote = new Store(dir, {
+      issuer: 'https://example.test',
+      subject: 'smoke',
+      project: 'p',
+      maxGraphs: 3,
+      maxBytes: 1024 * 1024,
+    });
+    const cloud = new GraphService(remote, 'https://graphs.example.test', { headlessOnly: true });
+    try {
+      const graphId = String((await cloud.run('create_graph', {})).graphId);
+      await cloud.attach(new Mock(graphId, 'headless'));
+      const result = await cloud.run('batch_mutate', {
+        graphId,
+        expectedRevision: 0,
+        operations: [{ op: 'set_expression', id: 'a', latex: 'a=3' }],
+      });
+      assert.equal(result.status, 'applied');
+      assert.equal(remote.get(graphId).revision, 1);
+      const db = new DatabaseSync(join(dir, 'remote.sqlite'), { readOnly: true });
+      try {
+        assert.equal(db.prepare('SELECT COUNT(*) AS total FROM operations').get()!.total, 0);
+      } finally {
+        db.close();
+      }
+    } finally {
+      remote.close();
+    }
   });
   it('serializes same-revision writers, replays retries and rejects different payloads', async () => {
     const [a, b, c] = await Promise.all([
@@ -723,5 +773,359 @@ describe('Workspace graph service', () => {
         err.code === 'INVALID_INPUT' &&
         !err.message.includes('INTERNAL_SECRET_MESSAGE'),
     );
+  });
+  it('tears down a dirty remote headless adapter on post-apply quota commit failure and replays the receipt', async () => {
+    const remoteDir = mkdtempSync(join(tmpdir(), 'desmos-service-remote-'));
+    const principal = {
+      issuer: 'https://issuer.example',
+      subject: 'alice',
+      project: 'default',
+      maxGraphs: 5,
+      maxBytes: 1024 * 1024,
+    };
+    const frameBytes = (f: Frame) =>
+      Buffer.byteLength(
+        JSON.stringify({ spec: f.spec, nativeState: f.nativeState, analysis: f.analysis }),
+        'utf8',
+      );
+    let rStore = new Store(remoteDir, principal);
+    const probeService = new GraphService(rStore, 'https://mcp.example', { headlessOnly: true });
+    const gid = String((await probeService.run('create_graph', { title: 'Tight' })).graphId);
+    const initial = rStore.get(gid);
+    const baseBytes = frameBytes(initial);
+    // Enough room for initial revision + begin() headroom (with key+hash+actor),
+    // but NOT enough room to commit the new revision carrying the 500-char expression.
+    const opHeadroom =
+      Buffer.byteLength('mcp', 'utf8') +
+      Buffer.byteLength('quota-fail', 'utf8') +
+      64 +
+      TERMINAL_RECEIPT_RESERVE_BYTES;
+    const tightMaxBytes = baseBytes + opHeadroom + 24;
+    rStore.close();
+
+    rStore = new Store(remoteDir, { ...principal, maxBytes: tightMaxBytes });
+    const rService = new GraphService(rStore, 'https://mcp.example', { headlessOnly: true });
+    const released: string[] = [];
+    let launches = 0;
+    const dirty = new Mock(gid, 'headless');
+    dirty.request = async (c) => {
+      if (c.method === 'apply') {
+        dirty.mutations++;
+        dirty.seq++;
+        dirty.frame = { spec: c.spec, nativeState: { mock: true, dirty: true }, analysis: {} };
+        return { kind: 'state', frame: dirty.frame, eventSequence: dirty.seq };
+      }
+      if (c.method === 'read') return { kind: 'state', frame: dirty.frame, eventSequence: dirty.seq };
+      if ('spec' in c) dirty.frame = { spec: c.spec, nativeState: { mock: true }, analysis: {} };
+      return { kind: 'state', frame: dirty.frame, eventSequence: dirty.seq };
+    };
+    rService.releaseGraph = async (target) => {
+      released.push(target);
+    };
+    rService.startHeadless = async (target) => {
+      launches++;
+      const fresh = new Mock(target, 'headless');
+      await rService.attach(fresh);
+    };
+    try {
+      await rService.attach(dirty);
+      const args = {
+        graphId: gid,
+        expectedRevision: 0,
+        idempotencyKey: 'quota-fail',
+        operations: [{ op: 'set_expression', id: 'big', latex: 'a=' + '1'.repeat(500) }],
+      };
+      const res = await rService.run('apply_operations', args);
+      assert.equal(res.status, 'error');
+      assert.equal(res.code, 'QUOTA_EXCEEDED');
+      assert.equal(res.revision, 0);
+      assert.notEqual(res.live, true);
+      assert.ok(Buffer.byteLength(JSON.stringify(res), 'utf8') <= TERMINAL_RECEIPT_RESERVE_BYTES);
+      assert.equal(dirty.mutations, 1);
+      assert.equal(dirty.disconnected, 'Commit failed');
+      assert.deepEqual(released, [gid]);
+      assert.equal((await rService.run('get_graph', { graphId: gid })).live, false);
+      assert.equal(rStore.get(gid).revision, 0);
+      assert.deepEqual(rStore.get(gid).spec.expressions, []);
+
+      // Dirty adapter can no longer flush its rejected edit as user or calculator.
+      dirty.seq++;
+      await rService.changed(dirty, dirty.seq);
+      await rService.checkpointAll();
+      assert.equal(rStore.get(gid).revision, 0);
+      assert.deepEqual(rStore.get(gid).spec.expressions, []);
+      assert.equal(rStore.history(gid).length, 1);
+
+      // Replaying the key returns the bounded persisted receipt without relaunching headless.
+      const replayed = await rService.run('apply_operations', args);
+      assert.equal(replayed.replayed, true);
+      assert.equal(replayed.status, 'error');
+      assert.equal(replayed.code, 'QUOTA_EXCEEDED');
+      assert.equal(replayed.revision, 0);
+      assert.equal(launches, 0);
+      assert.equal(
+        (
+          await rService.run('apply_operations', {
+            ...args,
+            operations: [{ op: 'set_expression', id: 'big', latex: 'a=9' }],
+          })
+        ).code,
+        'IDEMPOTENCY_CONFLICT',
+      );
+
+      // A subsequent live read relaunches a fresh adapter hydrated from unchanged revision 0.
+      const evaluated = await rService.run('validate_graph', { graphId: gid });
+      assert.equal(evaluated.status, 'ok');
+      assert.equal(launches, 1);
+      assert.equal(rStore.get(gid).revision, 0);
+      assert.deepEqual(rStore.get(gid).spec.expressions, []);
+
+      const db = new DatabaseSync(join(remoteDir, 'remote.sqlite'), { readOnly: true });
+      try {
+        const used = Number(
+          db
+            .prepare(
+              `SELECT
+                (SELECT COALESCE(SUM(bytes), 0) FROM revisions WHERE project_id=?) +
+                (SELECT COALESCE(SUM(bytes), 0) FROM operations WHERE project_id=?) +
+                (SELECT COALESCE(SUM(bytes), 0) FROM snapshots WHERE project_id=?) AS total`,
+            )
+            .get(rStore.workspaceId, rStore.workspaceId, rStore.workspaceId)!.total,
+        );
+        assert.ok(used <= tightMaxBytes);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rStore.close();
+      rmSync(remoteDir, { recursive: true, force: true });
+    }
+  });
+  it('tears down uncertain or dirty adapters even when Store.finish fails on quota or DB errors', async () => {
+    service.detach(adapter);
+    const released: string[] = [];
+    const remoteService = new GraphService(store, 'https://mcp.example', { headlessOnly: true });
+    remoteService.releaseGraph = async (target) => {
+      released.push(target);
+    };
+    const origFinish = store.finish.bind(store);
+    const origCommit = store.commit.bind(store);
+    try {
+      // Subcase A: BRIDGE_TIMEOUT + finish throwing QUOTA_EXCEEDED.
+      const a1 = new Mock(id, 'headless');
+      a1.lose = true;
+      await remoteService.attach(a1);
+      store.finish = () => {
+        throw new Fault('QUOTA_EXCEEDED', 'No room');
+      };
+      const r1 = await remoteService.run('apply_operations', {
+        graphId: id,
+        expectedRevision: 0,
+        idempotencyKey: 'uncertain-quota',
+        operations: [{ op: 'set_expression', id: 'a', latex: 'a=1' }],
+      });
+      assert.equal(r1.code, 'EXECUTION_UNCERTAIN');
+      assert.equal(r1.live, false);
+      assert.equal(a1.disconnected, 'Execution uncertain');
+      assert.deepEqual(released, [id]);
+      assert.equal((await remoteService.run('get_graph', { graphId: id })).live, false);
+      assert.equal(
+        (
+          await remoteService.run('apply_operations', {
+            graphId: id,
+            expectedRevision: 0,
+            idempotencyKey: 'uncertain-quota',
+            operations: [{ op: 'set_expression', id: 'a', latex: 'a=1' }],
+          })
+        ).code,
+        'EXECUTION_UNCERTAIN',
+      );
+
+      // Subcase B: BRIDGE_TIMEOUT + finish throwing raw DB error.
+      released.length = 0;
+      const a2 = new Mock(id, 'headless');
+      a2.lose = true;
+      await remoteService.attach(a2);
+      store.finish = () => {
+        throw new Error('SQLITE_FULL: disk full');
+      };
+      const r2 = await remoteService.run('apply_operations', {
+        graphId: id,
+        expectedRevision: 0,
+        idempotencyKey: 'uncertain-db',
+        operations: [{ op: 'set_expression', id: 'a', latex: 'a=2' }],
+      });
+      assert.equal(r2.code, 'EXECUTION_UNCERTAIN');
+      assert.equal(r2.live, false);
+      assert.equal(a2.disconnected, 'Execution uncertain');
+      assert.deepEqual(released, [id]);
+
+      // Subcase C: apply succeeded, commit threw QUOTA_EXCEEDED, and finish threw raw DB error.
+      released.length = 0;
+      const a3 = new Mock(id, 'headless');
+      await remoteService.attach(a3);
+      store.commit = () => {
+        throw new Fault('QUOTA_EXCEEDED', 'Workspace storage byte budget exceeded');
+      };
+      const r3 = await remoteService.run('apply_operations', {
+        graphId: id,
+        expectedRevision: 0,
+        idempotencyKey: 'commit-and-finish-fail',
+        operations: [{ op: 'set_expression', id: 'a', latex: 'a=3' }],
+      });
+      assert.equal(r3.code, 'QUOTA_EXCEEDED');
+      assert.equal(r3.revision, 0);
+      assert.equal(r3.live, false);
+      assert.equal(a3.disconnected, 'Commit failed');
+      assert.deepEqual(released, [id]);
+      assert.equal(store.get(id).revision, 0);
+
+      // Subcase D: strict rollback + finish throwing raw DB error tears down and reports uncertain.
+      released.length = 0;
+      store.commit = origCommit;
+      const a4 = new Mock(id, 'headless');
+      await remoteService.attach(a4);
+      const r4 = await remoteService.run('apply_operations', {
+        graphId: id,
+        expectedRevision: 0,
+        idempotencyKey: 'rollback-finish-fail',
+        operations: [{ op: 'set_expression', id: 'bad', latex: 'x=' }],
+      });
+      assert.equal(r4.code, 'EXECUTION_UNCERTAIN');
+      assert.equal(r4.live, false);
+      assert.equal(a4.disconnected, 'Execution uncertain');
+      assert.deepEqual(released, [id]);
+      assert.equal(store.get(id).revision, 0);
+    } finally {
+      store.finish = origFinish;
+      store.commit = origCommit;
+    }
+
+    // Local mode also detaches and disconnects a dirty web-app adapter on commit failure.
+    const localDirty = new Mock(id, 'web-app');
+    await service.attach(localDirty);
+    const localOrigCommit = store.commit.bind(store);
+    try {
+      store.commit = () => {
+        throw new Fault('PERSISTENCE_ERROR', 'Simulated commit failure');
+      };
+      const localRes = await write(0, 'a=99', 'local-commit-fail');
+      assert.equal(localRes.code, 'PERSISTENCE_ERROR');
+      assert.equal(localRes.live, false);
+      assert.equal(localDirty.disconnected, 'Commit failed');
+      assert.equal((await run('get_graph')).live, false);
+    } finally {
+      store.commit = localOrigCommit;
+    }
+    localDirty.seq++;
+    await service.changed(localDirty, localDirty.seq);
+    assert.equal(store.get(id).revision, 0);
+  });
+  it('persists a bounded compact rollback receipt when full diagnostics exceed remote quota', async () => {
+    const remoteDir = mkdtempSync(join(tmpdir(), 'desmos-service-rollback-'));
+    const principal = {
+      issuer: 'https://issuer.example',
+      subject: 'bob',
+      project: 'default',
+      maxGraphs: 5,
+      maxBytes: 1024 * 1024,
+    };
+    let rStore = new Store(remoteDir, principal);
+    const setup = new GraphService(rStore, 'https://mcp.example', { headlessOnly: true });
+    const gid = String((await setup.run('create_graph', { title: 'Rollback quota' })).graphId);
+    const baseBytes = Buffer.byteLength(
+      JSON.stringify({
+        spec: rStore.get(gid).spec,
+        nativeState: rStore.get(gid).nativeState,
+        analysis: rStore.get(gid).analysis,
+      }),
+      'utf8',
+    );
+    const key = 'big-rollback';
+    const hydratedFrameBytes = Buffer.byteLength(
+      JSON.stringify({
+        spec: rStore.get(gid).spec,
+        nativeState: { mock: true },
+        analysis: rStore.get(gid).analysis,
+      }),
+      'utf8',
+    );
+    assert.ok(hydratedFrameBytes >= baseBytes);
+    const maxBytes =
+      hydratedFrameBytes +
+      Buffer.byteLength('mcp', 'utf8') +
+      Buffer.byteLength(key, 'utf8') +
+      64 +
+      TERMINAL_RECEIPT_RESERVE_BYTES;
+    rStore.close();
+
+    rStore = new Store(remoteDir, { ...principal, maxBytes });
+    const rService = new GraphService(rStore, 'https://mcp.example', { headlessOnly: true });
+    const adapterRemote = new Mock(gid, 'headless');
+    adapterRemote.request = async (c) => {
+      if (c.method === 'apply') {
+        return {
+          kind: 'state',
+          eventSequence: adapterRemote.seq,
+          frame: adapterRemote.frame,
+          rejected: { bad: { isError: true, errorMessage: 'E'.repeat(2000) } },
+        };
+      }
+      if ('spec' in c) adapterRemote.frame = { spec: c.spec, nativeState: { mock: true }, analysis: {} };
+      return { kind: 'state', frame: adapterRemote.frame, eventSequence: adapterRemote.seq };
+    };
+    try {
+      await rService.attach(adapterRemote);
+      const args = {
+        graphId: gid,
+        expectedRevision: 0,
+        idempotencyKey: key,
+        operations: [{ op: 'set_expression', id: 'bad', latex: 'x=' }],
+      };
+      const res = await rService.run('apply_operations', args);
+      assert.equal(res.status, 'rolled_back');
+      assert.equal(res.code, 'EXPRESSION_ERROR');
+      assert.equal(res.graphId, gid);
+      assert.equal(res.revision, 0);
+      assert.match(String(res.message), /Diagnostics omitted/);
+      assert.equal('rejectedAnalysis' in res, false);
+      assert.equal('diagnostics' in res, false);
+      assert.ok(Buffer.byteLength(JSON.stringify(res), 'utf8') <= TERMINAL_RECEIPT_RESERVE_BYTES);
+      assert.equal(adapterRemote.disconnected, undefined);
+
+      const replayed = await rService.run('apply_operations', args);
+      assert.deepEqual(replayed, { ...res, replayed: true });
+    } finally {
+      rStore.close();
+      rmSync(remoteDir, { recursive: true, force: true });
+    }
+  });
+  it('labels remote incidental animation checkpoints as calculator while preserving local user actor', async () => {
+    const notices: Notice[] = [];
+    adapter.notify = (n) => {
+      adapter.ack = n.eventSequence;
+      notices.push(n);
+    };
+    adapter.frame.spec.expressions.push({ id: 't', type: 'expression', latex: 't=1' });
+    adapter.seq++;
+    await service.changed(adapter, adapter.seq);
+    assert.equal(store.history(id)[0]?.actor, 'user');
+    assert.equal(notices.at(-1)?.actor, 'user');
+
+    service.detach(adapter);
+    const remoteNotices: Notice[] = [];
+    const remoteService = new GraphService(store, 'https://mcp.example', { headlessOnly: true });
+    const headless = new Mock(id, 'headless');
+    headless.notify = (n) => {
+      headless.ack = n.eventSequence;
+      remoteNotices.push(n);
+    };
+    await remoteService.attach(headless);
+    headless.frame.spec.expressions[0] = { id: 't', type: 'expression', latex: 't=2' };
+    headless.seq++;
+    await remoteService.changed(headless, headless.seq);
+    assert.equal(store.history(id)[0]?.actor, 'calculator');
+    assert.equal(store.history(id)[0]?.action, 'edit');
+    assert.equal(remoteNotices.at(-1)?.actor, 'calculator');
   });
 });

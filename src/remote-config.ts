@@ -113,6 +113,9 @@ export function remoteConfig(env: NodeJS.ProcessEnv = process.env, argv: string[
   const project = env.DESMOS_REMOTE_PROJECT ?? 'default';
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(project)) throw new Error('Invalid DESMOS_REMOTE_PROJECT');
   return {
+    // Creation persists first. Production also hydrates the server calculator
+    // before returning, while the offline development CLI can start lazily.
+    prewarm: !dev,
     dev,
     host,
     port,

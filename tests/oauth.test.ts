@@ -362,6 +362,10 @@ describe('OAuth access token verification', () => {
     const tokenNoScope = await signAccessToken({ scope: undefined });
     const p3 = await oauth.verify(tokenNoScope);
     assert.deepEqual(p3.scopes, []);
+    assert.deepEqual((await oauth.verify(await signAccessToken({ nbf: undefined }))).scopes, [
+      'graphs:read',
+      'graphs:write',
+    ]);
     assert.equal(fetchState.jwksCalls, 1);
   });
 
@@ -399,7 +403,6 @@ describe('OAuth access token verification', () => {
       await signAccessToken({ exp: now - 1 }),
       await signAccessToken({ exp: undefined }),
       await signAccessToken({ nbf: now + 60 }),
-      await signAccessToken({ nbf: undefined }),
       await signAccessToken({ nbf: now + 10, exp: now + 5 }),
       await signAccessToken({ sub: '' }),
       await signAccessToken({ sub: '   ' }),
