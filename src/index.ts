@@ -19,12 +19,12 @@ import {
 
 const VALID_COMMANDS = new Set(['mcp', 'start', 'open', 'status', 'stop', 'daemon']);
 const USAGE =
-  'Usage: desmos-mcp [mcp | start | open | status | stop | daemon | serve [--port PORT] | remote-copy SOURCE DESTINATION] [--version | --help]';
+  'Usage: desmos-mcp [mcp | start | open | status | stop | daemon | serve [--port PORT] | remote-copy SOURCE DESTINATION | remote-account DIRECTORY OWNER_ID [--confirm PLAN]] [--version | --help]';
 
 function formatHelp(version: string): string {
   return [
     `desmos-mcp v${version}`,
-    'Local MCP gateway and interactive graph workspace for the Desmos Graphing Calculator.',
+    'MCP gateway and interactive graph workspace for the Desmos Graphing Calculator.',
     `Requires Node.js >=${MIN_NODE_MAJOR}.0.0.`,
     '',
     'Usage:',
@@ -41,6 +41,8 @@ function formatHelp(version: string): string {
     '  daemon   Run the workspace daemon in the foreground with logs on stderr',
     '  serve [--port 3000]  Streamable HTTP gateway (temporary loopback unless configured for hosting)',
     '  remote-copy SOURCE DESTINATION  Offline backup or restore into a new directory',
+    '  remote-account DIRECTORY OWNER_ID  Preview removal of one offline remote account',
+    '    --confirm PLAN  Permanently remove only the reviewed account and all its projects',
     '',
     'Environment:',
     '  DESMOS_WORKSPACE  Workspace directory (default: ~/.desmos-mcp)',
@@ -153,7 +155,7 @@ async function main(argv: string[]) {
   if (
     (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) ||
     (argv.length === 2 &&
-      (VALID_COMMANDS.has(argv[0]) || argv[0] === 'serve') &&
+      (VALID_COMMANDS.has(argv[0]) || ['serve', 'remote-copy', 'remote-account'].includes(argv[0])) &&
       (argv[1] === '--help' || argv[1] === '-h'))
   ) {
     console.log(formatHelp(packageVersion()));
@@ -161,6 +163,17 @@ async function main(argv: string[]) {
   }
 
   const command = argv[0] ?? 'mcp';
+  if (
+    command === 'remote-account' &&
+    (argv.length === 3 || (argv.length === 5 && argv[3] === '--confirm' && argv[4]))
+  ) {
+    validateNodeVersion();
+    const { remoteAccount } = await import('./remote-account.js');
+    const outcome = remoteAccount(argv[1], argv[2], argv[4]);
+    console.log(JSON.stringify(outcome));
+    if (outcome.status === 'partial') process.exitCode = 2;
+    return;
+  }
   if (command === 'remote-copy' && argv.length === 3) {
     validateNodeVersion();
     const { copyRemoteData } = await import('./remote-backup.js');

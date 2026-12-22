@@ -96,13 +96,23 @@ node dist/index.js remote-copy /backups/desmos-001 /restore/desmos-001
 
 The command uses SQLite backup, checks integrity, ownership and revision links, and verifies managed snapshots. A backup carries a checksum manifest. Restore checks it before copying into a new or empty directory. Keep backup storage encrypted and authenticated separately. Test retrieval as two users in isolation before switching the data path. For rollback, stop the new server and return to the previous image and verified data copy. Do not downgrade a live schema.
 
-History retains up to 100 undo entries. Named snapshots and keyed retry records count toward storage. Confirmed graph deletion removes its history, receipts and workspace snapshots. Pending file cleanup retries on workspace startup. Existing exports and independent backups survive. Before external use define backup retention, deletion lag and the account removal procedure. For an account request, verify the requester and obtain explicit confirmation, disable new grants, revoke tokens and sessions, inventory every project, remove the confirmed graphs, verify snapshot cleanup and remove residual identity records under operator review. There is no automated account purge endpoint. Do not promise a deletion deadline until the policy is approved.
+History retains up to 100 undo entries. Named snapshots and keyed retry records count toward storage. Confirmed graph deletion removes its history, receipts and workspace snapshots. Pending file cleanup retries on workspace startup. Existing downloads and independent backups survive. Set and communicate backup retention and deletion lag before external use.
+
+### Remove a remote account offline
+
+Only the operator can run this command. It has no HTTP route or MCP tool. It covers **all projects for one owner** in the selected remote database. For a single graph use the normal viewer confirmation instead.
+
+1. Verify the requester's identity and offer an export. Match the verified issuer and subject to the internal UUID in the remote database's `users.id`. Never use an email, graph ID or project ID as the account identifier.
+2. Revoke access at the provider, prevent new grants and shut down the gateway. This also clears in-memory browser sessions. Keep the gateway stopped throughout the procedure.
+3. Preview the deletion with `node dist/index.js remote-account /data/desmos OWNER_UUID`. Use the actual data directory. Check the counts and confirm the scope with the user. The preview returns a confirmation string tied to the account and its current data.
+4. **Only after confirmation**, run `node dist/index.js remote-account /data/desmos OWNER_UUID --confirm PLAN` with that exact string. A changed plan must be reviewed again. This permanently removes the owner's graphs, revisions, retry records and managed snapshots, then the projects and local identity mapping. It does not delete an external identity-provider account.
+5. Check the outcome. A `partial` result exits with code 2. Resolve file access problems before requesting a new preview. Review any untracked files separately. Do not delete a shared directory to resolve a partial result. Verify other accounts before reopening admission. Keep access revoked to prevent creation of a new workspace. Address prior backups under the approved retention policy, including reapplying confirmed removals after recovery.
 
 ## Verification and release boundary
 
-- `npm run test:remote` exercises OAuth with a simulated identity provider, stateless transport, denial cases, shared storage, project boundaries, quotas, worker recovery, draft handling and backup/restore.
+- `npm run test:remote` exercises the real token verifier and browser session flow with a simulated identity provider, stateless transport, denial cases, shared storage, project boundaries, quotas, worker recovery, draft handling, account removal and backup/restore.
 - `npm test` adds the original offline suite. `npm run test:package` verifies the local distribution path in isolation.
-- `npm run test:e2e` needs network access to Desmos. It runs local and remote browser tests sequentially, including a mobile-sized preview, revision-checked slider save, calculator eviction and restoration, projectile range and two intersecting curves.
-- Docker CI builds and runs the container without publishing it. A successful control-plane check does not prove browser sandbox compatibility on a VPS.
+- `npm run test:e2e` needs network access to Desmos. It runs local and remote browser tests sequentially, including a mobile-sized preview, revision-checked slider save, preservation of an overlapping draft, calculator eviction and restoration, projectile range and two intersecting curves.
+- Docker CI builds the container and launches the hosted entrypoint with synthetic settings and networking disabled. It checks health, OAuth discovery, missing credentials, and blocked private routes. A successful control-plane check does not prove browser sandbox compatibility on a VPS.
 
 No domain, live authorization provider, public endpoint or external client account is configured here. Obtain authorization for hosted Desmos use, review privacy and recovery policy, and verify the real authorization flow and calculator sandbox before allowing external access. The next stage can connect compatible hosts to the canonical HTTPS URL. In-chat MCP Apps are a later phase.

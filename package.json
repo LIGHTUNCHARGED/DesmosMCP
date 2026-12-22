@@ -29,7 +29,7 @@
     "test": "tsx --test tests/*.test.ts",
     "test:integration": "tsx --test tests/integration.test.ts",
     "test:e2e": "npm run build && tsx --test --test-concurrency=1 tests/e2e/*.test.ts",
-    "test:remote": "tsx --test tests/remote.test.ts tests/transport.test.ts tests/worker.test.ts tests/hosted.test.ts tests/oauth.test.ts tests/ownership.test.ts tests/backup.test.ts",
+    "test:remote": "tsx --test tests/remote*.test.ts tests/transport.test.ts tests/worker.test.ts tests/hosted.test.ts tests/oauth.test.ts tests/ownership.test.ts tests/backup.test.ts",
     "lint": "prettier --check src web tests scripts .github/workflows",
     "prepack": "npm run build",
     "pack:release": "npm run build && node scripts/pack-release.mjs",
