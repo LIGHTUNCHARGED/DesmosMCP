@@ -62,18 +62,44 @@ jobs:
       - name: Check configuration gates and isolated loopback health
         run: |
           set -eu
-          if docker run --network none --rm desmos-remote:check; then exit 1; fi
+          if timeout 15s docker run --network none --rm desmos-remote:check >startup.log 2>&1; then exit 1; fi
+          grep -q 'Missing or invalid DESMOS_PUBLIC_ORIGIN' startup.log
           docker run --network none --rm --entrypoint node desmos-remote:check -e '
             const {existsSync} = require("node:fs");
             const {chromium} = require("playwright-core");
             if (!process.getuid() || !existsSync(chromium.executablePath())) process.exit(1);'
-          docker run -d --network none --name check desmos-remote:check node --input-type=module -e '
-            import {startRemote} from "./dist/remote.js";
-            import {remoteConfig} from "./dist/remote-config.js";
-            await startRemote(remoteConfig({}));'
+          # Exercise the production entrypoint with synthetic configuration.
+          # No network interface, published ports, external identity or real key.
+          docker run -d --network none --name check --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt=no-new-privileges \
+            -e DESMOS_REMOTE_DATA_DIR=/tmp/test-gateway \
+            -e DESMOS_PUBLIC_ORIGIN=https://mcp.example.test \
+            -e DESMOS_OAUTH_ISSUER=https://issuer.example.test \
+            -e DESMOS_OAUTH_AUDIENCE=https://mcp.example.test/mcp \
+            -e DESMOS_OAUTH_JWKS_URI=https://issuer.example.test/keys \
+            -e DESMOS_OAUTH_CLIENT_ID=viewer -e DESMOS_OAUTH_CLIENT_SECRET=fixture \
+            -e DESMOS_API_KEY=fixture -e DESMOS_HOSTING_APPROVED=yes desmos-remote:check
           trap 'docker logs check; docker rm -f check' EXIT
           for n in {1..15}; do
-            if docker exec check node -e 'fetch("http://127.0.0.1:3000/health/live").then(r=>process.exit(r.ok?0:1))'; then exit 0; fi
+            if docker exec check node -e 'require("node:http").get({host:"127.0.0.1",port:3000,path:"/health/ready",headers:{Host:"mcp.example.test"}},r=>process.exit(r.statusCode===200?0:1))'; then break; fi
             sleep 1
           done
-          exit 1
+          docker exec -i check node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {get} from 'node:http';
+          const request = (path) => new Promise((resolve,reject) => {
+            get({host:'127.0.0.1', port:3000, headers:{Host:'mcp.example.test'},path},res=>{
+              let body='';
+              res.on('data',chunk=>body+=chunk);
+              res.on('end',()=>resolve({body,headers:res.headers,status:res.statusCode}));
+            }).on('error',reject);
+          });
+          for(const path of ['/health/live','/health/ready']) assert.equal((await request(path)).status,200);
+          const metadata = await request('/.well-known/oauth-protected-resource/mcp');
+          assert.equal(JSON.parse(metadata.body).resource,'https://mcp.example.test/mcp');
+          const challenge=await request('/mcp');
+          assert.equal(challenge.status,401);
+          assert.match(challenge.headers['www-authenticate'],/resource_metadata=/);
+          assert.equal((await request('/api/session')).status,401);
+          for(const path of ['/pair','/rpc','/ws','/remote.sqlite']) assert.equal((await request(path)).status,404);
+          NODE

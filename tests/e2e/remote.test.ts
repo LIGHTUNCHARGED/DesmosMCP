@@ -90,6 +90,31 @@ test(
       assert.deepEqual(batch.operations, [{ op: 'set_slider', expressionId: 'a', value: 3 }]);
       assert.equal((await response.json()).revision, 1);
       assert.equal(await evaluate(), 6);
+      // An agent and a human edit the same slider from r1. Saving the draft
+      // must preserve it for review, never overwrite the agent's r2.
+      await p.getByText('r1', { exact: true }).first().waitFor({ timeout: 8000 });
+      await slider.press('ArrowRight');
+      await p
+        .getByText(/Unsaved draft/)
+        .first()
+        .waitFor({ timeout: 8000 });
+      const concurrent = await call('set_slider', {
+        graphId,
+        expectedRevision: 1,
+        expressionId: 'a',
+        value: 1,
+        idempotencyKey: 'conflict-fixture',
+      });
+      assert.equal(concurrent.revision, 2);
+      await save.click({ timeout: 8000 });
+      await p.getByText(/Your draft was kept/).waitFor({ timeout: 8000 });
+      assert.equal(await p.getByRole('button', { name: /Rebase onto/ }).count(), 0);
+      assert.equal(await evaluate(), 4);
+      await p.getByRole('button', { name: 'Keep draft' }).click();
+      await p
+        .getByText(/Unsaved draft/)
+        .first()
+        .waitFor();
       assert.equal(await p.evaluate(() => document.body.scrollWidth <= window.innerWidth), true);
       assert.deepEqual(errors, []);
     } finally {
@@ -104,10 +129,10 @@ test(
       live = (graphs as { live: boolean }[])[0].live;
     }
     assert(!live, 'The headless calculator remained live after idle timeout');
-    assert.equal(await evaluate(), 6);
-    assert.equal((await call('get_graph', { graphId })).revision, 1);
+    assert.equal(await evaluate(), 4);
+    assert.equal((await call('get_graph', { graphId })).revision, 2);
     // Free the only slot in this disposable test workspace before each fixture.
-    await call('delete_graph', { graphId, expectedRevision: 1, confirm: true });
+    await call('delete_graph', { graphId, expectedRevision: 2, confirm: true });
     const template = await client.readResource({ uri: 'desmos://examples/simulations' });
     assert('text' in template.contents[0]);
     const projectile = JSON.parse(template.contents[0].text).examples.find(
