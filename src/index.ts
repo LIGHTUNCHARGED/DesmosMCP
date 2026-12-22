@@ -19,7 +19,7 @@ import {
 
 const VALID_COMMANDS = new Set(['mcp', 'start', 'open', 'status', 'stop', 'daemon']);
 const USAGE =
-  'Usage: desmos-mcp [mcp | start | open | status | stop | daemon | serve [--port PORT]] [--version | --help]';
+  'Usage: desmos-mcp [mcp | start | open | status | stop | daemon | serve [--port PORT] | remote-copy SOURCE DESTINATION] [--version | --help]';
 
 function formatHelp(version: string): string {
   return [
@@ -40,6 +40,7 @@ function formatHelp(version: string): string {
     '  stop     Stop the workspace daemon (saved graphs stay on disk)',
     '  daemon   Run the workspace daemon in the foreground with logs on stderr',
     '  serve [--port 3000]  Streamable HTTP gateway (temporary loopback unless configured for hosting)',
+    '  remote-copy SOURCE DESTINATION  Offline backup or restore into a new directory',
     '',
     'Environment:',
     '  DESMOS_WORKSPACE  Workspace directory (default: ~/.desmos-mcp)',
@@ -160,6 +161,13 @@ async function main(argv: string[]) {
   }
 
   const command = argv[0] ?? 'mcp';
+  if (command === 'remote-copy' && argv.length === 3) {
+    validateNodeVersion();
+    const { copyRemoteData } = await import('./remote-backup.js');
+    await copyRemoteData(argv[1], argv[2]);
+    console.log('Verified remote data copy completed.');
+    return;
+  }
   if (command === 'serve') {
     validateNodeVersion();
     const { serve } = await import('./remote.js');

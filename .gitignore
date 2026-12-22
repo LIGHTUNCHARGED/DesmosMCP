@@ -20,6 +20,12 @@ npm-debug.log*
 coverage/
 test-results/
 
+# Server-only state and offline backups
+remote.sqlite*
+remote-owner.sqlite*
+remote-graphs/
+backup-manifest.json
+
 # Private planning notes and local coding-agent context
 /AGENTS.md
 /agent.md
