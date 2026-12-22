@@ -5,7 +5,7 @@ RUN npm ci --ignore-scripts
 COPY tsconfig.json README.md ./
 COPY src ./src
 COPY web ./web
-COPY docs/agent-guide.md docs/tool-reference.md ./docs/
+COPY docs/agent-guide.md docs/tool-reference.md docs/remote.md ./docs/
 COPY scripts/pack-release.mjs ./scripts/
 RUN npm run pack:release && npm prune --omit=dev --ignore-scripts
 

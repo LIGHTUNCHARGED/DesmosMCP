@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const DOCS = ['agent-guide.md', 'tool-reference.md'];
+const DOCS = ['agent-guide.md', 'tool-reference.md', 'remote.md'];
 const BUNDLED = ['lucide-react', 'react', 'react-dom'];
 const REQUIRED_JS = ['index.js', 'daemon.js', 'server.js', 'workspace.js'];
 const SHEBANG = '#!/usr/bin/env node\n';

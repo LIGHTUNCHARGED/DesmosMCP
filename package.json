@@ -13,7 +13,8 @@
     "dist/web",
     "!dist/**/*.map",
     "docs/agent-guide.md",
-    "docs/tool-reference.md"
+    "docs/tool-reference.md",
+    "docs/remote.md"
   ],
   "engines": {
     "node": ">=24.0.0"
@@ -27,7 +28,8 @@
     "inspect": "npx @modelcontextprotocol/inspector node dist/index.js",
     "test": "tsx --test tests/*.test.ts",
     "test:integration": "tsx --test tests/integration.test.ts",
-    "test:e2e": "npm run build && tsx --test tests/e2e/*.test.ts",
+    "test:e2e": "npm run build && tsx --test --test-concurrency=1 tests/e2e/*.test.ts",
+    "test:remote": "tsx --test tests/remote.test.ts tests/transport.test.ts tests/worker.test.ts tests/hosted.test.ts tests/oauth.test.ts tests/ownership.test.ts tests/backup.test.ts",
     "lint": "prettier --check src web tests scripts .github/workflows",
     "prepack": "npm run build",
     "pack:release": "npm run build && node scripts/pack-release.mjs",

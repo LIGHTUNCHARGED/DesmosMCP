@@ -1,6 +1,8 @@
 # Desmos MCP agent guide
 
-Use this guide after connecting to the local `desmos` server. For installation, follow the [npx quick start](https://github.com/LIGHTUNCHARGED/DesmosMCP#run-with-npx). Read this guide through MCP at `desmos://documentation/agent-guide`. The [tool reference](tool-reference.md) lists arguments, aliases and limits.
+Use this guide with local stdio or the remote Streamable HTTP gateway. For installation, follow the [local npx quick start](https://github.com/LIGHTUNCHARGED/DesmosMCP#run-with-npx) or [remote operator guide](https://github.com/LIGHTUNCHARGED/DesmosMCP/blob/remote-mcp/docs/remote.md). Read this guide through MCP at `desmos://documentation/agent-guide`. The [tool reference](tool-reference.md) lists arguments, aliases and limits.
+
+**Remote connections.** Use the exact HTTPS endpoint provided by the operator and authorize through the host. Never ask the user to paste tokens or supply an owner ID. Share the returned viewer URL only with its owner. The browser requires a separate sign-in. Manual changes are drafts until the user selects **Save changes**. Read the revision again before editing. A cached graph with `calculatorError` already exists. Retry validation on that ID after resolving the error.
 
 **Verify the connection.** The v0.2.1 package exposes 36 tools. Check the server version from initialization and call `list_graphs`. An empty result is valid. No graph edits are needed for setup. All clients sharing a workspace should use the same release.
 

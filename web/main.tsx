@@ -2833,7 +2833,7 @@ function SessionWorkspace({ urlGraphId }: { urlGraphId: string }) {
         <div className="hosted-bar" role="region" aria-label="Hosted graph sync controls">
           <div className="hosted-bar-status">
             <span className="hosted-bar-label">
-              {view?.live ? 'Cloud live' : 'Cloud cached'}
+              {view?.live ? 'Live calculator' : 'Saved graph'}
               {hostedState?.lastSyncedAt ? ` · Synced ${formatTime(hostedState.lastSyncedAt)}` : ''}
             </span>
             {hostedState?.dirty && (

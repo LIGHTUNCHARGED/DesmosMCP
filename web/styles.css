@@ -2258,6 +2258,29 @@ a {
   }
 }
 
+@media (max-width: 600px) {
+  .topbar {
+    height: auto;
+    min-height: var(--topbar-h);
+    flex-wrap: wrap;
+    padding-block: 5px;
+  }
+  .topbar-group-left {
+    flex: 1 0 168px;
+  }
+  .topbar-group-left .menu-anchor {
+    min-width: 0;
+  }
+  .session-trigger {
+    max-width: 100%;
+    width: 100%;
+  }
+  .topbar-group-right {
+    flex: 1 1 auto;
+    justify-content: space-between;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

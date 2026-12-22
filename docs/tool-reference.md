@@ -4,6 +4,8 @@ Desmos MCP v0.2.1 provides 36 tool names, including six aliases. Use the [npx qu
 
 ## Conventions
 
+Both transports use the same names and argument shapes. For the [remote gateway](https://github.com/LIGHTUNCHARGED/DesmosMCP/blob/remote-mcp/docs/remote.md), the authorization server supplies identity and permissions. Every MCP request requires `graphs:read`. Edits, creation, import, history changes and named saves also require `graphs:write`. Permanent deletion requires `graphs:delete` and explicit confirmation. Treat HTTP 401 as a sign-in or refresh request, 403 as insufficient authorization, and 429 as a request to back off. Do not substitute session IDs for credentials.
+
 - **Tool names:** stable `snake_case`. Compatibility aliases are registered alongside canonical names so clients using session- or operation-oriented naming work identically. Dispatch always receives the **original tool name** and **validated canonical `camelCase` arguments**.
 - **Optimistic concurrency:** each edit to an existing graph requires `graphId` and `expectedRevision` (non-negative integer). Graph-editing tools also accept `idempotencyKey` to make retries safe and `validationMode` (`"strict"` or `"draft"`) to control rollback on newly introduced expression errors. `delete_graph` is strict and accepts only `{ graphId, expectedRevision, confirm: true }` (no `idempotencyKey` or `validationMode`).
 - **Error signaling:** dispatch returns `{ status: "applied" | "ok" | "rolled_back" | "error", code?, message?, graphId?, revision?, ... }`. The MCP server sets `isError: true` whenever `status` is `"error"` or `"rolled_back"`, or when input validation / dispatch throws.

@@ -2,7 +2,23 @@
 
 Create a 2D graph from an AI client, change a slider in the browser, then ask the agent to inspect the same graph. The MCP gateway and the official Desmos calculator share a persistent local workspace.
 
-[Connect an MCP client](#connect-an-mcp-client) · [Setup prompt](#setup-prompt) · [Agent guide](docs/agent-guide.md) · [Tool reference](docs/tool-reference.md) · [Security](#security-and-data)
+[Remote gateway](docs/remote.md) · [Connect a local client](#connect-an-mcp-client) · [Setup prompt](#setup-prompt) · [Agent guide](docs/agent-guide.md) · [Tool reference](docs/tool-reference.md)
+
+## Try Streamable HTTP on this branch
+
+The `remote-mcp` branch adds a separate HTTP gateway with the same 36 tools, resources and prompts. The server owns the calculator and returns a viewer URL. Use **Save changes** to commit a browser draft and **Refresh** to load agent edits. The browser can run on a phone without Node.js once the service is hosted.
+
+```sh
+git clone --branch remote-mcp https://github.com/LIGHTUNCHARGED/DesmosMCP.git
+cd DesmosMCP
+npm ci
+npm run build
+node dist/index.js serve --port 3000
+```
+
+Point MCP Inspector at `http://127.0.0.1:3000/mcp`. Open `http://127.0.0.1:3000/` on the same machine to see the viewer. This development listener has one temporary test identity and deletes its data on graceful shutdown. Never expose it through a tunnel.
+
+See the [remote operator guide](docs/remote.md) for OAuth, tenant isolation, Docker, backup and restore, and the free hosting recommendation. External hosting, domain and TLS setup, client account tests and in-chat MCP Apps are separate follow-up steps. The npx release below remains the local stdio edition.
 
 ## Run with npx
 
