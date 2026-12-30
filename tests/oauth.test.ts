@@ -793,3 +793,286 @@ describe('OAuth browser OIDC login, sessions, and logout', () => {
     assert.equal(closedCb.statusCode, 503);
   });
 });
+
+describe('OAuth verifiedSession introspection and revocation', () => {
+  async function loginBrowser(
+    oauth: OAuth,
+    stateRef: { lastNonce: string },
+    cookie?: string,
+  ): Promise<string> {
+    const login = await runLogin(oauth, '/', stateRef);
+    const state = login.authUrl.searchParams.get('state')!;
+    const cb = makeRes();
+    await oauth.callback(
+      makeReq({
+        method: 'GET',
+        url: `/auth/callback?code=code-1&state=${encodeURIComponent(state)}`,
+        cookie: cookie ? `${cookie}; ${login.loginCookie}` : login.loginCookie,
+      }),
+      cb.res,
+    );
+    assert.equal(cb.statusCode, 302);
+    return extractCookiePair(cb, SESSION_COOKIE);
+  }
+
+  it('matches synchronous session() without calling introspection when unconfigured', async () => {
+    const fetchState = setupOidcFetch({});
+    const oauth = createOAuth();
+    const sessionCookie = await loginBrowser(oauth, fetchState);
+
+    const sync = oauth.session(makeReq({ cookie: sessionCookie }));
+    const verified = await oauth.verifiedSession(makeReq({ cookie: sessionCookie }));
+    assert.deepEqual(verified, sync);
+    assert.deepEqual(Object.keys(verified!).sort(), ['csrf', 'principal']);
+    assert.equal(fetchState.introspectionCalls, 0);
+
+    // Mutating returned scopes does not affect stored session.
+    verified!.principal.scopes.push('admin:all');
+    assert.deepEqual(
+      (await oauth.verifiedSession(makeReq({ cookie: sessionCookie })))?.principal.scopes,
+      ['openid', 'graphs:read', 'graphs:write'],
+    );
+  });
+
+  it('verifies opaque browser tokens with OIDC client audience, binds subject, prevents broadening, and keeps tokens private', async (t) => {
+    const opaqueToken = 'opaque-browser-secret-token-xyz';
+    let responseFactory: () => Response = () =>
+      jsonResponse({
+        active: true,
+        iss: ISSUER,
+        sub: 'oidc-user-42',
+        client_id: CLIENT_ID,
+        aud: [CLIENT_ID, 'https://other.example.com'],
+        token_type: 'Bearer',
+        scope: 'openid graphs:read graphs:write graphs:delete admin:all',
+      });
+    const fetchState = setupOidcFetch({
+      tokenHandler: async (_body, _headers, lastNonce) =>
+        jsonResponse({
+          access_token: opaqueToken,
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: 'openid graphs:read graphs:write',
+          id_token: await signIdToken(lastNonce),
+        }),
+      introspectionHandler: async (body, headers) => {
+        assert.equal(headers.get('authorization'), basicAuthHeader(CLIENT_ID, CLIENT_SECRET));
+        assert.equal(body.get('token_type_hint'), 'access_token');
+        assert.equal(body.get('token'), opaqueToken);
+        return responseFactory();
+      },
+    });
+    const oauth = createOAuth({ introspectionUri: INTROSPECTION_URI });
+    const sessionCookie = await loginBrowser(oauth, fetchState);
+
+    const verified = await oauth.verifiedSession(makeReq({ cookie: sessionCookie }));
+    assert.ok(verified);
+    assert.deepEqual(Object.keys(verified).sort(), ['csrf', 'principal']);
+    assert.equal(JSON.stringify(verified).includes(opaqueToken), false);
+    assert.equal(sessionCookie.includes(opaqueToken), false);
+    assert.deepEqual(verified.principal, {
+      issuer: ISSUER,
+      subject: 'oidc-user-42',
+      scopes: ['openid', 'graphs:read', 'graphs:write'],
+    });
+    assert.equal(fetchState.introspectionCalls, 1);
+
+    // Narrowing persists and never re-broadens on a later response.
+    responseFactory = () =>
+      jsonResponse({ active: true, sub: 'oidc-user-42', scope: 'openid graphs:read' });
+    const narrowed = await oauth.verifiedSession(makeReq({ cookie: sessionCookie }));
+    assert.deepEqual(narrowed?.principal.scopes, ['openid', 'graphs:read']);
+    responseFactory = () =>
+      jsonResponse({
+        active: true,
+        sub: 'oidc-user-42',
+        scope: 'openid graphs:read graphs:write',
+      });
+    const stillNarrow = await oauth.verifiedSession(makeReq({ cookie: sessionCookie }));
+    assert.deepEqual(stillNarrow?.principal.scopes, ['openid', 'graphs:read']);
+
+    // Bearer verify() still enforces MCP AUDIENCE (not CLIENT_ID).
+    const mcpToken = await signAccessToken({ sub: 'oidc-user-42', aud: AUDIENCE });
+    responseFactory = () => jsonResponse({ active: true, sub: 'oidc-user-42', aud: CLIENT_ID });
+    await assert.rejects(() => oauth.verify(mcpToken));
+
+    // Earlier introspection exp clamps session expiry.
+    const nowMs = Date.now();
+    t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+    responseFactory = () =>
+      jsonResponse({
+        active: true,
+        sub: 'oidc-user-42',
+        exp: Math.floor(nowMs / 1000) + 30,
+      });
+    assert.ok(await oauth.verifiedSession(makeReq({ cookie: sessionCookie })));
+    t.mock.timers.tick(31_000);
+    const beforeCalls = fetchState.introspectionCalls;
+    assert.equal(await oauth.verifiedSession(makeReq({ cookie: sessionCookie })), undefined);
+    assert.equal(fetchState.introspectionCalls, beforeCalls);
+    t.mock.timers.reset();
+  });
+
+  it('rejects unusable browser access tokens during callback when introspection is enabled', async () => {
+    const badTokens = [
+      { access_token: '', token_type: 'Bearer' },
+      { access_token: 'bad token', token_type: 'Bearer' },
+      { access_token: 'bad\ntoken', token_type: 'Bearer' },
+      { access_token: 'a'.repeat(16_385), token_type: 'Bearer' },
+      { access_token: 'opaque-token', token_type: 'DPoP' },
+    ];
+    let current = badTokens[0];
+    const fetchState = setupOidcFetch({
+      tokenHandler: async (_b, _h, lastNonce) =>
+        jsonResponse({
+          ...current,
+          expires_in: 3600,
+          scope: 'openid graphs:read',
+          id_token: await signIdToken(lastNonce),
+        }),
+    });
+    const oauth = createOAuth({ introspectionUri: INTROSPECTION_URI });
+
+    for (const token of badTokens) {
+      current = token;
+      const login = await runLogin(oauth, '/', fetchState);
+      const cb = makeRes();
+      await oauth.callback(
+        makeReq({
+          method: 'GET',
+          url: `/auth/callback?code=c&state=${encodeURIComponent(login.authUrl.searchParams.get('state')!)}`,
+          cookie: login.loginCookie,
+        }),
+        cb.res,
+      );
+      assert.equal(cb.statusCode, 401);
+      assert.ok(
+        getSetCookies(cb).some((c) => c.startsWith(`${LOGIN_COOKIE}=;`) && c.includes('Max-Age=0')),
+      );
+    }
+  });
+
+  it('deletes session on revocation or claim mismatches and fails closed on transient errors', async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    let responseFactory: () => Response = () => jsonResponse({ active: true, sub: 'oidc-user-42' });
+    const fetchState = setupOidcFetch({
+      introspectionHandler: async () => responseFactory(),
+    });
+    const oauth = createOAuth({ introspectionUri: INTROSPECTION_URI });
+
+    // Transient provider failures fail closed without permanently deleting the session.
+    const resilientCookie = await loginBrowser(oauth, fetchState);
+    for (const failure of [
+      () => jsonResponse({ error: 'server_error' }, 500),
+      () => new Response(null, { status: 302, headers: { location: 'https://evil.example/i' } }),
+      () => {
+        throw new Error('network down');
+      },
+    ]) {
+      responseFactory = failure;
+      assert.equal(await oauth.verifiedSession(makeReq({ cookie: resilientCookie })), undefined);
+    }
+    responseFactory = () => jsonResponse({ active: true, sub: 'oidc-user-42' });
+    assert.ok(await oauth.verifiedSession(makeReq({ cookie: resilientCookie })));
+
+    // Revocation and claim mismatches reject and permanently delete the session.
+    const invalidResponses: Array<[string, Record<string, unknown>]> = [
+      ['inactive', { active: false, sub: 'oidc-user-42' }],
+      ['missing sub', { active: true }],
+      ['wrong sub', { active: true, sub: 'other-user' }],
+      ['wrong issuer', { active: true, sub: 'oidc-user-42', iss: `${ISSUER}/` }],
+      ['MCP audience mismatch', { active: true, sub: 'oidc-user-42', aud: AUDIENCE }],
+      ['other audience mismatch', { active: true, sub: 'oidc-user-42', aud: 'https://other.example' }],
+      ['client_id mismatch', { active: true, sub: 'oidc-user-42', client_id: 'other-client' }],
+      ['token_type mismatch', { active: true, sub: 'oidc-user-42', token_type: 'DPoP' }],
+      ['expired exp', { active: true, sub: 'oidc-user-42', exp: nowSeconds - 10 }],
+      ['future nbf', { active: true, sub: 'oidc-user-42', nbf: nowSeconds + 60 }],
+      ['invalid scope', { active: true, sub: 'oidc-user-42', scope: 'graphs:read bad"scope' }],
+    ];
+    for (const [label, body] of invalidResponses) {
+      const sessionCookie = await loginBrowser(oauth, fetchState);
+      responseFactory = () => jsonResponse(body);
+      assert.equal(
+        await oauth.verifiedSession(makeReq({ cookie: sessionCookie })),
+        undefined,
+        `Expected rejection for ${label}`,
+      );
+      assert.equal(oauth.session(makeReq({ cookie: sessionCookie })), undefined, label);
+      const callsBefore = fetchState.introspectionCalls;
+      assert.equal(await oauth.verifiedSession(makeReq({ cookie: sessionCookie })), undefined, label);
+      assert.equal(fetchState.introspectionCalls, callsBefore, `No re-introspect for ${label}`);
+    }
+  });
+
+  it('coalesces concurrent introspection calls and handles concurrent logout, rotation, and close', async () => {
+    let release!: (res: Response) => void;
+    let waitForStart!: () => void;
+    let started = new Promise<void>((resolve) => {
+      waitForStart = resolve;
+    });
+    const fetchState = setupOidcFetch({
+      tokenHandler: async (_b, _h, lastNonce) =>
+        jsonResponse({
+          access_token: `tok-${Math.random()}`,
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: 'openid graphs:read',
+          id_token: await signIdToken(lastNonce),
+        }),
+      introspectionHandler: () =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+          waitForStart();
+        }),
+    });
+    const oauth = createOAuth({ introspectionUri: INTROSPECTION_URI });
+    const resetStart = () => {
+      started = new Promise<void>((resolve) => {
+        waitForStart = resolve;
+      });
+    };
+
+    // Stampede: 5 concurrent calls share 1 introspection request.
+    const stampedeCookie = await loginBrowser(oauth, fetchState);
+    const burst = Promise.all(
+      Array.from({ length: 5 }, () => oauth.verifiedSession(makeReq({ cookie: stampedeCookie }))),
+    );
+    await started;
+    assert.equal(fetchState.introspectionCalls, 1);
+    release(jsonResponse({ active: true, sub: 'oidc-user-42', aud: CLIENT_ID }));
+    const results = await burst;
+    assert.ok(results.every((r) => r?.principal.subject === 'oidc-user-42'));
+
+    // Concurrent logout during in-flight introspection prevents session resurrection.
+    resetStart();
+    const logoutCall = oauth.verifiedSession(makeReq({ cookie: stampedeCookie }));
+    await started;
+    assert.equal(fetchState.introspectionCalls, 2);
+    const logoutRes = makeRes();
+    oauth.logout(makeReq({ method: 'POST', url: '/logout', cookie: stampedeCookie }), logoutRes.res);
+    assert.equal(logoutRes.statusCode, 204);
+    release(jsonResponse({ active: true, sub: 'oidc-user-42' }));
+    assert.equal(await logoutCall, undefined);
+    assert.equal(oauth.session(makeReq({ cookie: stampedeCookie })), undefined);
+    assert.equal(await oauth.verifiedSession(makeReq({ cookie: stampedeCookie })), undefined);
+    assert.equal(fetchState.introspectionCalls, 2);
+
+    // Concurrent session rotation invalidates the old session without touching the new one.
+    resetStart();
+    const oldCookie = await loginBrowser(oauth, fetchState);
+    const oldCall = oauth.verifiedSession(makeReq({ cookie: oldCookie }));
+    await started;
+    const newCookie = await loginBrowser(oauth, fetchState, oldCookie);
+    release(jsonResponse({ active: false }));
+    assert.equal(await oldCall, undefined);
+    assert.ok(oauth.session(makeReq({ cookie: newCookie })));
+
+    // Concurrent close() during in-flight introspection fails closed cleanly.
+    resetStart();
+    const closeCall = oauth.verifiedSession(makeReq({ cookie: newCookie }));
+    await started;
+    oauth.close();
+    release(jsonResponse({ active: true, sub: 'oidc-user-42' }));
+    assert.equal(await closeCall, undefined);
+  });
+});

@@ -102,6 +102,9 @@ test(
       session(req: import('node:http').IncomingMessage) {
         return req.headers.cookie === 'test=a' ? { principal: user('a'), csrf: 'csrf-a' } : undefined;
       },
+      async verifiedSession(req: import('node:http').IncomingMessage) {
+        return this.session(req);
+      },
       logout(_req: unknown, res: import('node:http').ServerResponse) {
         res.writeHead(204).end();
       },

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import {
@@ -19,9 +19,14 @@ import { OAuth, type Principal } from './oauth.js';
 import { remoteConfig, type RemoteConfig } from './remote-config.js';
 import { MAX_BYTES } from './protocol.js';
 import { Tenants, identity, scopes } from './tenants.js';
-import { handleMcp } from './transport.js';
+import { handleMcp, scopeFor, type McpActivity } from './transport.js';
+import type { Dispatch } from './tools.js';
+import { ErrorCode } from './domain.js';
 
-type Auth = Pick<OAuth, 'verify' | 'session' | 'login' | 'callback' | 'logout' | 'close'>;
+type Auth = Pick<
+  OAuth,
+  'verify' | 'session' | 'verifiedSession' | 'login' | 'callback' | 'logout' | 'close'
+>;
 const metadataPath = '/.well-known/oauth-protected-resource/mcp';
 const graphPath = /^\/session\/[0-9a-f-]{36}$/;
 const requestBody = z.strictObject({
@@ -94,6 +99,9 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
     principal: { issuer: 'loopback', subject: 'development', scopes },
   };
   const rates = new Rates();
+  // Short-lived correlation only. An operator cannot link identities across
+  // restarts from these records, and an issuer or subject is never logged.
+  const correlationKey = randomBytes(32);
   let serving = false,
     active = 0;
   let origin = '',
@@ -103,7 +111,47 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
     { headersTimeout: 10000, requestTimeout: 30000, keepAliveTimeout: 5000 },
     (req, res) => {
       const id = randomUUID(),
-        begin = Date.now();
+        begin = performance.now();
+      let activity: McpActivity | undefined;
+      let workspace: string | undefined;
+      let outcome: string | undefined;
+      let revision: number | undefined;
+      const observe =
+        (dispatch: Dispatch): Dispatch =>
+        async (name, args) => {
+          const result = await dispatch(name, args);
+          const error = ErrorCode.safeParse(result.code);
+          if (error.success) outcome = error.data;
+          else if (result.code === 'QUOTA_EXCEEDED' || result.code === 'REQUEST_CANCELLED')
+            outcome = result.code;
+          else if (
+            result.status === 'applied' ||
+            result.status === 'ok' ||
+            result.status === 'rolled_back'
+          )
+            outcome = result.status;
+          else outcome = 'error';
+          if (typeof result.revision === 'number' && Number.isSafeInteger(result.revision))
+            revision = result.revision;
+          return result;
+        };
+      if (!config.dev)
+        res.once('close', () => {
+          console.error(
+            JSON.stringify({
+              id,
+              workspace,
+              method: activity?.method,
+              tool: activity?.tool,
+              outcome,
+              revision,
+              status: res.writableFinished ? res.statusCode : 499,
+              ms: Math.round(performance.now() - begin),
+              active,
+              workers: tenants?.size ?? 0,
+            }),
+          );
+        });
       res.setHeader('X-Request-Id', id);
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('Referrer-Policy', 'no-referrer');
@@ -168,16 +216,6 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
       const finish = () => {
         clearTimeout(timer);
         active--;
-        if (!config.dev)
-          console.error(
-            JSON.stringify({
-              id,
-              status: res.statusCode,
-              ms: Date.now() - begin,
-              active,
-              workers: tenants.size,
-            }),
-          );
       };
       const handle = async () => {
         const method = req.method;
@@ -195,8 +233,12 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
             bearer_methods_supported: ['header'],
           });
         }
-        const admit = (principal: Principal) =>
-          rates.admit('user:' + identity(principal, config.project), config.rpm);
+        const admit = (principal: Principal) => {
+          const key = identity(principal, config.project);
+          if (!config.dev)
+            workspace = createHmac('sha256', correlationKey).update(key).digest('hex').slice(0, 20);
+          return rates.admit('user:' + key, config.rpm);
+        };
         if (path === '/mcp') {
           let user: Principal;
           if (auth) {
@@ -223,9 +265,12 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
           return handleMcp(
             req,
             res,
-            tenants.dispatch(user, 'mcp', signal),
+            observe(tenants.dispatch(user, 'mcp', signal)),
             signal,
             auth ? { scopes: user.scopes, metadata: origin + metadataPath } : undefined,
+            (event) => {
+              activity = event;
+            },
           );
         }
         if (auth && method === 'GET') {
@@ -238,8 +283,20 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
         const asset = method === 'GET' && /^\/assets\/[\w-]+\.(js|css)$/.test(path);
         if (!page && !asset && path !== '/api/session' && path !== '/api' && path !== '/logout')
           return reject(res, 404, 'Not found');
-        const session = auth ? auth.session(req) : devSession;
+        // Local logout must remain available when the identity provider is down.
+        const session = auth
+          ? path === '/logout'
+            ? auth.session(req)
+            : await auth.verifiedSession(req)
+          : devSession;
+        if (signal.aborted) return;
         if (!session) {
+          // A transient provider failure leaves the local session intact.
+          // Refuse access without restarting login or discarding a draft.
+          if (auth?.session(req)) {
+            res.setHeader('Retry-After', '5');
+            return reject(res, 503, 'Session verification unavailable. Try again shortly.');
+          }
           if (!anonymous()) return rejectRate();
           if (page && auth) return auth.login(req, res, path);
           return reject(res, 401, 'Sign in again');
@@ -297,7 +354,13 @@ export async function startRemote(config: RemoteConfig, provider?: Auth) {
         } catch (err) {
           return reject(res, err instanceof RangeError ? 413 : 400, 'Invalid browser input');
         }
-        const result = await tenants.dispatch(session.principal, 'user', signal)(input.name, input.args);
+        const known =
+          scopeFor(input.name) || input.name === 'pause_access' || input.name === 'export_image';
+        activity = { method: 'viewer', tool: known ? input.name : 'unknown' };
+        const result = await observe(tenants.dispatch(session.principal, 'user', signal))(
+          input.name,
+          input.args,
+        );
         return json(res, result.code === 'UNAUTHORIZED' ? 403 : 200, result);
       };
       void handle()

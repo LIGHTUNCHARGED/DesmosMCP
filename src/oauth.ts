@@ -50,7 +50,18 @@ interface SessionEntry {
   principal: Principal;
   csrf: string;
   expiresAt: number;
+  accessToken?: string;
+  pendingIntrospection?: Promise<boolean>;
 }
+
+interface IntrospectionExpectation {
+  audience: string;
+  requireSubject?: boolean;
+  clientId?: string;
+}
+
+type IntrospectionResult =
+  { ok: true; scopes: string[]; expiresAt?: number } | { ok: false; revoked: boolean; error: string };
 
 interface PendingLogin {
   codeVerifier: string;
@@ -290,6 +301,17 @@ function sendRedirect(res: ServerResponse, location: string, cookies: string[]):
     .end();
 }
 
+function snapshotSession(entry: SessionEntry): { principal: Principal; csrf: string } {
+  return {
+    principal: {
+      issuer: entry.principal.issuer,
+      subject: entry.principal.subject,
+      scopes: [...entry.principal.scopes],
+    },
+    csrf: entry.csrf,
+  };
+}
+
 function pruneExpired<T extends { expiresAt: number }>(map: Map<string, T>, now: number): void {
   for (const [key, entry] of map) {
     if (entry.expiresAt <= now) map.delete(key);
@@ -374,7 +396,11 @@ export class OAuth {
     let scopes = extractScopes(payload);
 
     if (this.introspectionConfig !== undefined) {
-      scopes = await this.verifyIntrospection(token, subject, scopes);
+      const result = await this.introspect(token, subject, scopes, {
+        audience: this.config.audience,
+      });
+      if (!result.ok) throw new Error(result.error);
+      scopes = result.scopes;
     }
     if (this.closed) throw new Error('OAuth client is closed');
 
@@ -573,6 +599,7 @@ export class OAuth {
 
     let subject: string;
     let scopes: string[];
+    let accessToken: string | undefined;
     try {
       if (
         idPayload.iss !== this.config.issuer ||
@@ -587,6 +614,21 @@ export class OAuth {
       subject = assertValidSubject(idPayload.sub);
       // RFC 6749 §5.1 allows omission when the granted scope equals the request.
       scopes = parseScopes(tokens.scope === undefined ? LOGIN_SCOPE : tokens.scope, false);
+      if (this.introspectionConfig !== undefined) {
+        const rawAccessToken = tokens.access_token;
+        if (
+          typeof rawAccessToken !== 'string' ||
+          rawAccessToken.length === 0 ||
+          rawAccessToken.length > MAX_TOKEN_LENGTH ||
+          /\s/.test(rawAccessToken) ||
+          CONTROL_CHAR_RE.test(rawAccessToken) ||
+          typeof tokens.token_type !== 'string' ||
+          tokens.token_type.toLowerCase() !== 'bearer'
+        ) {
+          throw new Error('Invalid access token');
+        }
+        accessToken = rawAccessToken;
+      }
     } catch {
       sendJson(res, 401, { error: 'Authentication failed' }, { 'set-cookie': [clearLogin] });
       return;
@@ -609,14 +651,14 @@ export class OAuth {
     // Rotate session on authentication to prevent session fixation.
     const previousSessionId = readCookie(req, SESSION_COOKIE);
     if (previousSessionId !== undefined) {
-      this.sessions.delete(hashToken(previousSessionId));
+      this.deleteSession(hashToken(previousSessionId));
     }
 
     pruneExpired(this.sessions, finishNow);
     while (this.sessions.size >= MAX_SESSIONS) {
       const oldest = this.sessions.keys().next().value;
       if (oldest === undefined) break;
-      this.sessions.delete(oldest);
+      this.deleteSession(oldest);
     }
 
     const sessionId = randomToken();
@@ -629,6 +671,7 @@ export class OAuth {
       },
       csrf,
       expiresAt,
+      ...(accessToken !== undefined ? { accessToken } : {}),
     });
 
     const maxAgeSeconds = Math.max(1, Math.floor((expiresAt - finishNow) / 1000));
@@ -639,30 +682,67 @@ export class OAuth {
   }
 
   session(req: IncomingMessage): { principal: Principal; csrf: string } | undefined {
-    if (this.closed) return undefined;
-    const sessionId = readCookie(req, SESSION_COOKIE);
-    if (sessionId === undefined) return undefined;
-    const key = hashToken(sessionId);
-    const entry = this.sessions.get(key);
-    if (!entry) return undefined;
-    if (entry.expiresAt <= Date.now()) {
-      this.sessions.delete(key);
+    const current = this.readSession(req);
+    return current ? snapshotSession(current.entry) : undefined;
+  }
+
+  async verifiedSession(
+    req: IncomingMessage,
+  ): Promise<{ principal: Principal; csrf: string } | undefined> {
+    const current = this.readSession(req);
+    if (!current) return undefined;
+    if (this.introspectionConfig === undefined) return snapshotSession(current.entry);
+
+    const { key, entry } = current;
+    const token = entry.accessToken;
+    if (!token) {
+      this.deleteSession(key, entry);
       return undefined;
     }
-    return {
-      principal: {
-        issuer: entry.principal.issuer,
-        subject: entry.principal.subject,
-        scopes: [...entry.principal.scopes],
-      },
-      csrf: entry.csrf,
-    };
+
+    let pending = entry.pendingIntrospection;
+    if (!pending) {
+      const promise = this.introspect(token, entry.principal.subject, [...entry.principal.scopes], {
+        audience: this.config.clientId,
+        requireSubject: true,
+        clientId: this.config.clientId,
+      })
+        .then((result) => {
+          if (!this.isCurrentSession(key, entry)) {
+            this.deleteSession(key, entry);
+            return false;
+          }
+          if (!result.ok) {
+            if (result.revoked) this.deleteSession(key, entry);
+            return false;
+          }
+          const allowed = new Set(result.scopes);
+          entry.principal.scopes = entry.principal.scopes.filter((scope) => allowed.has(scope));
+          if (result.expiresAt !== undefined) {
+            entry.expiresAt = Math.min(entry.expiresAt, result.expiresAt);
+          }
+          if (entry.expiresAt <= Date.now()) {
+            this.deleteSession(key, entry);
+            return false;
+          }
+          return true;
+        })
+        .finally(() => {
+          if (entry.pendingIntrospection === promise) entry.pendingIntrospection = undefined;
+        });
+      entry.pendingIntrospection = promise;
+      pending = promise;
+    }
+
+    const valid = await pending;
+    if (!valid || !this.isCurrentSession(key, entry)) return undefined;
+    return snapshotSession(entry);
   }
 
   logout(req: IncomingMessage, res: ServerResponse): void {
     const sessionId = readCookie(req, SESSION_COOKIE);
     if (sessionId !== undefined) {
-      this.sessions.delete(hashToken(sessionId));
+      this.deleteSession(hashToken(sessionId));
     }
     const loginId = readCookie(req, LOGIN_COOKIE);
     if (loginId !== undefined) {
@@ -685,9 +765,35 @@ export class OAuth {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.sweepTimer);
+    for (const entry of this.sessions.values()) entry.accessToken = undefined;
     this.sessions.clear();
     this.pendingLogins.clear();
     this.oidcConfigPromise = undefined;
+  }
+
+  private readSession(req: IncomingMessage): { key: string; entry: SessionEntry } | undefined {
+    if (this.closed) return undefined;
+    const sessionId = readCookie(req, SESSION_COOKIE);
+    if (sessionId === undefined) return undefined;
+    const key = hashToken(sessionId);
+    const entry = this.sessions.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.deleteSession(key, entry);
+      return undefined;
+    }
+    return { key, entry };
+  }
+
+  private isCurrentSession(key: string, entry: SessionEntry): boolean {
+    return !this.closed && this.sessions.get(key) === entry && entry.expiresAt > Date.now();
+  }
+
+  private deleteSession(key: string, expected?: SessionEntry): void {
+    const entry = this.sessions.get(key);
+    if (!entry || (expected !== undefined && entry !== expected)) return;
+    entry.accessToken = undefined;
+    this.sessions.delete(key);
   }
 
   private sweep(): void {
@@ -734,11 +840,12 @@ export class OAuth {
     return this.oidcConfigPromise;
   }
 
-  private async verifyIntrospection(
+  private async introspect(
     token: string,
     subject: string,
-    jwtScopes: string[],
-  ): Promise<string[]> {
+    baseScopes: string[],
+    expected: IntrospectionExpectation,
+  ): Promise<IntrospectionResult> {
     const introspectionConfig = this.introspectionConfig!;
     let response: Awaited<ReturnType<typeof oidc.tokenIntrospection>>;
     try {
@@ -746,35 +853,48 @@ export class OAuth {
         token_type_hint: 'access_token',
       });
     } catch {
-      throw new Error('Token introspection failed');
+      return { ok: false, revoked: false, error: 'Token introspection failed' };
     }
     if (response.active !== true) {
-      throw new Error('Access token is not active');
+      return { ok: false, revoked: true, error: 'Access token is not active' };
     }
     if (response.iss !== undefined && response.iss !== this.config.issuer) {
-      throw new Error('Introspection issuer mismatch');
+      return { ok: false, revoked: true, error: 'Introspection issuer mismatch' };
     }
-    if (response.sub !== undefined && response.sub !== subject) {
-      throw new Error('Introspection subject mismatch');
+    if (
+      expected.requireSubject
+        ? response.sub !== subject
+        : response.sub !== undefined && response.sub !== subject
+    ) {
+      return { ok: false, revoked: true, error: 'Introspection subject mismatch' };
     }
-    if (response.aud !== undefined && !hasValidAudience(response.aud, this.config.audience)) {
-      throw new Error('Introspection audience mismatch');
+    if (
+      expected.clientId !== undefined &&
+      response.client_id !== undefined &&
+      response.client_id !== expected.clientId
+    ) {
+      return { ok: false, revoked: true, error: 'Introspection client mismatch' };
+    }
+    if (response.aud !== undefined && !hasValidAudience(response.aud, expected.audience)) {
+      return { ok: false, revoked: true, error: 'Introspection audience mismatch' };
     }
     if (
       response.token_type !== undefined &&
       (typeof response.token_type !== 'string' || response.token_type.toLowerCase() !== 'bearer')
     ) {
-      throw new Error('Introspection token type mismatch');
+      return { ok: false, revoked: true, error: 'Introspection token type mismatch' };
     }
     const nowSeconds = Math.floor(Date.now() / 1000);
+    let expiresAt: number | undefined;
     if (response.exp !== undefined) {
       if (
         typeof response.exp !== 'number' ||
         !Number.isFinite(response.exp) ||
         response.exp <= nowSeconds
       ) {
-        throw new Error('Introspection token expired');
+        return { ok: false, revoked: true, error: 'Introspection token expired' };
       }
+      expiresAt = response.exp * 1000;
     }
     if (response.nbf !== undefined) {
       if (
@@ -782,13 +902,22 @@ export class OAuth {
         !Number.isFinite(response.nbf) ||
         response.nbf > nowSeconds
       ) {
-        throw new Error('Introspection token not yet valid');
+        return { ok: false, revoked: true, error: 'Introspection token not yet valid' };
       }
     }
     if (response.scope !== undefined) {
-      const activeScopes = new Set(parseScopes(response.scope, false));
-      return jwtScopes.filter((scope) => activeScopes.has(scope));
+      let activeScopes: Set<string>;
+      try {
+        activeScopes = new Set(parseScopes(response.scope, false));
+      } catch {
+        return { ok: false, revoked: true, error: 'Introspection scope invalid' };
+      }
+      return {
+        ok: true,
+        scopes: baseScopes.filter((scope) => activeScopes.has(scope)),
+        expiresAt,
+      };
     }
-    return jwtScopes;
+    return { ok: true, scopes: baseScopes, expiresAt };
   }
 }
