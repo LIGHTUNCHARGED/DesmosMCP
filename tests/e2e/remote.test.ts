@@ -6,6 +6,35 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { chromium } from 'playwright';
 import { remoteConfig } from '../../src/remote-config.js';
+type Args = Record<string, unknown>;
+
+// A synthetic travelling wave, independent of any user's graphs. Keep the
+// parameter t free for the curve and animate the phase p in the replica.
+const wave = {
+  title: 'Travelling wave',
+  expressions: [
+    {
+      type: 'expression',
+      id: 'phase',
+      latex: 'p=0',
+      sliderBounds: { min: '0', max: '100', step: '0.1' },
+    },
+    {
+      type: 'expression',
+      id: 'amplitude',
+      latex: 'a=0.5',
+      sliderBounds: { min: '0.1', max: '0.9', step: '0.1' },
+    },
+    {
+      type: 'expression',
+      id: 'surface',
+      latex: '\\left(t-a\\sin\\left(t-p\\right),a\\cos\\left(t-p\\right)\\right)',
+      parametricDomain: { min: '-10', max: '10' },
+    },
+  ],
+  viewport: { left: -8, right: 8, bottom: -2, top: 2 },
+  ticker: { handlerLatex: 'p\\to p+0.1', minStepLatex: '100', playing: false, open: true },
+};
 
 async function browser() {
   for (const channel of process.env.DESMOS_BROWSER
@@ -19,6 +48,99 @@ async function browser() {
   }
   throw new Error('No sandboxed browser available');
 }
+
+test(
+  '30 seconds of mobile animation stays local while the remote graph is stable',
+  { timeout: 150000 },
+  async (t) => {
+    const { startRemote } = (await import(
+      pathToFileURL(resolve('dist/remote.js')).href
+    )) as typeof import('../../src/remote.js');
+    const edge = await startRemote({ ...remoteConfig({ DESMOS_REMOTE_PORT: '0' }), prewarm: true });
+    const client = new Client(
+      { name: 'playback-check', version: '1' },
+      { versionNegotiation: { mode: 'auto' } },
+    );
+    t.after(async () => {
+      try {
+        await client.close();
+      } finally {
+        await edge.close();
+      }
+    });
+    await client.connect(new StreamableHTTPClientTransport(new URL(edge.origin + '/mcp')));
+    const invoke = async (name: string, args: Args) => {
+      const reply = await client.callTool({ name, arguments: args });
+      const result = reply.structuredContent as Args;
+      assert(!reply.isError, name + ' ' + result?.code);
+      return result;
+    };
+    const start = performance.now();
+    const graph = await invoke('create_graph', wave);
+    const cold = performance.now() - start;
+    assert.equal(graph.live, true);
+    assert.deepEqual(graph.diagnostics, []);
+    const graphId = graph.graphId;
+    const reads: number[] = [],
+      writes: number[] = [];
+    let revision = graph.revision;
+    for (let i = 0; i < 20; i++) {
+      const read = performance.now();
+      assert.equal((await invoke('get_graph', { graphId })).revision, revision);
+      reads.push(performance.now() - read);
+      const edit = performance.now();
+      const result = await invoke('set_slider', {
+        graphId,
+        expectedRevision: revision,
+        expressionId: 'amplitude',
+        value: i % 2 === 0 ? 0.6 : 0.5,
+        idempotencyKey: 'sample-' + i,
+      });
+      writes.push(performance.now() - edit);
+      assert.equal(result.revision, i + 1);
+      revision = result.revision;
+    }
+    const p95 = (xs: number[]) => Math.round(xs.sort((a, b) => a - b)[Math.ceil(xs.length * 0.95) - 1]);
+    t.diagnostic(
+      `Loopback wave, cold create ${Math.round(cold)} ms, 20 warm samples p95 read ${p95(reads)} ms and slider change ${p95(writes)} ms`,
+    );
+    const b = await browser();
+    try {
+      const page = await b.newPage({
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        hasTouch: true,
+      });
+      await page.goto(String(graph.url));
+      await page.locator('[data-ready=true]').waitFor({ timeout: 25000 });
+      const calls: string[] = [];
+      page.on('request', (r) => {
+        if (r.method() === 'POST' && r.url() === edge.origin + '/api')
+          calls.push(String(r.postDataJSON().name));
+      });
+      const phase = page.getByRole('slider').first();
+      const sample = async () => Number(await phase.getAttribute('aria-valuenow'));
+      const initial = await sample();
+      await page.getByRole('button', { name: 'Play local preview' }).click();
+      const pause = page.getByRole('button', { name: 'Pause local preview' });
+      await pause.waitFor({ timeout: 8000 });
+      await delay(15000);
+      const midway = await sample();
+      await delay(15000);
+      const final = await sample();
+      await pause.click();
+      assert(
+        midway > initial && final > midway,
+        `Preview phase failed to advance: ${initial}, ${midway}, ${final}`,
+      );
+      assert.deepEqual(calls, []);
+      assert.equal((await invoke('get_graph', { graphId })).revision, revision);
+      assert.equal((await invoke('evaluate_math', { graphId, latex: 'p' })).value, 0);
+    } finally {
+      await b.close();
+    }
+  },
+);
 
 test(
   'Streamable HTTP, autonomous calculator, mobile Save and idle restoration',
