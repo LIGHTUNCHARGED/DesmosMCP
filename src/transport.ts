@@ -7,6 +7,8 @@ import type { Dispatch } from './tools.js';
 
 export type ToolScope = 'graphs:read' | 'graphs:write' | 'graphs:delete';
 
+export type McpActivity = { method: string; tool?: string };
+
 /** Maximum encoded HTTP POST request body accepted by handleMcp (10 MiB, matching protocol MAX_BYTES). */
 export const MAX_REQUEST_BYTES = MAX_BYTES;
 
@@ -57,6 +59,22 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
 ]);
 
 const FETCH_METHODS = new Set(['GET', 'POST', 'DELETE', 'PUT', 'PATCH', 'OPTIONS']);
+
+const MCP_METHODS: ReadonlySet<string> = new Set([
+  'initialize',
+  'ping',
+  'notifications/initialized',
+  'notifications/cancelled',
+  'notifications/progress',
+  'tools/list',
+  'tools/call',
+  'resources/list',
+  'resources/read',
+  'resources/templates/list',
+  'prompts/list',
+  'prompts/get',
+  'completion/complete',
+]);
 
 // Explicit default-deny classification for all 36 registered tool names and aliases.
 const TOOL_SCOPES: ReadonlyMap<string, ToolScope> = new Map<string, ToolScope>([
@@ -112,6 +130,27 @@ export function scopeFor(name: string): ToolScope | undefined {
     return undefined;
   }
   return TOOL_SCOPES.get(name);
+}
+
+function extractMcpActivity(parsedBody: unknown): McpActivity | undefined {
+  if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+    return undefined;
+  }
+  const body = parsedBody as Record<string, unknown>;
+  if (body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+    return undefined;
+  }
+  const method = MCP_METHODS.has(body.method) ? body.method : 'unknown';
+  if (method !== 'tools/call') {
+    return { method };
+  }
+  const params = body.params;
+  const rawName =
+    params && typeof params === 'object' && !Array.isArray(params)
+      ? (params as Record<string, unknown>).name
+      : undefined;
+  const tool = typeof rawName === 'string' && scopeFor(rawName) !== undefined ? rawName : 'unknown';
+  return { method, tool };
 }
 
 class HttpRequestError extends Error {
@@ -494,6 +533,7 @@ export async function handleMcp(
   dispatch: Dispatch,
   signal: AbortSignal,
   authorization?: { scopes: readonly string[]; metadata: string },
+  onActivity?: (activity: McpActivity) => void,
 ): Promise<void> {
   if (typeof dispatch !== 'function') {
     throw new TypeError('handleMcp requires a dispatch function');
@@ -622,6 +662,12 @@ export async function handleMcp(
         );
         await sendErrorResponse(res, 403, 'Insufficient scope');
         return;
+      }
+    }
+    if (onActivity && hasParsedBody) {
+      const activity = extractMcpActivity(parsedBody);
+      if (activity) {
+        onActivity(activity);
       }
     }
     handler = createMcpHandler(() => createMCPServer(dispatch), {

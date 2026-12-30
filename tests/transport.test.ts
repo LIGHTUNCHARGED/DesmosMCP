@@ -8,7 +8,13 @@ import { InMemoryTransport } from '@modelcontextprotocol/server';
 
 import { createMCPServer, createServer } from '../src/server.js';
 import { TOOL_DEFINITIONS, type Dispatch } from '../src/tools.js';
-import { MAX_REQUEST_BYTES, handleMcp, scopeFor, type ToolScope } from '../src/transport.js';
+import {
+  MAX_REQUEST_BYTES,
+  handleMcp,
+  scopeFor,
+  type McpActivity,
+  type ToolScope,
+} from '../src/transport.js';
 
 const SAMPLE_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
@@ -847,5 +853,431 @@ describe('handleMcp over isolated loopback HTTP', () => {
     });
     assert.equal(followUp.status, 200);
     assert.ok(followUp.body.includes('list_graphs'));
+  });
+});
+
+describe('handleMcp activity callback', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  it('reports only allowlisted methods and registered tool names without leaking private fields', async () => {
+    const secretGraphId = 'alpha-secret-id-9f31';
+    const secretToken = 'bearer-secret-jwt-987';
+    const secretCookie = 'sid-secret-cookie-654';
+    const secretUrlParam = 'url-secret-value-321';
+    const secretLatex = 'y=999x+12345';
+    const activities: McpActivity[] = [];
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const graphs = new Map([[secretGraphId, { title: 'Private Title', revision: 2 }]]);
+    const dispatch = makeScopedDispatch(
+      graphs,
+      new Set<ToolScope>(['graphs:read', 'graphs:write']),
+      calls,
+    );
+
+    const server = await startLoopback((req, res) =>
+      handleMcp(req, res, dispatch, new AbortController().signal, undefined, (activity) => {
+        activities.push(activity);
+      }),
+    );
+    cleanups.push(() => server.close());
+
+    const legacyClient = new Client(
+      { name: 'activity-legacy', version: '1.0.0' },
+      { versionNegotiation: { mode: 'legacy' } },
+    );
+    await legacyClient.connect(new StreamableHTTPClientTransport(server.url));
+    cleanups.push(() => legacyClient.close());
+    assert.ok(activities.some((a) => a.method === 'initialize'));
+    assert.ok(activities.some((a) => a.method === 'notifications/initialized'));
+
+    const client = new Client(
+      { name: 'activity-check', version: '1.0.0' },
+      { versionNegotiation: { mode: 'auto' } },
+    );
+    await client.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`${server.url.href}?graphId=${secretGraphId}&token=${secretUrlParam}`),
+        {
+          requestInit: {
+            headers: {
+              authorization: `Bearer ${secretToken}`,
+              cookie: `session=${secretCookie}`,
+            },
+          },
+        },
+      ),
+    );
+    cleanups.push(() => client.close());
+
+    await client.listTools();
+    await client.listResources();
+    await client.listResourceTemplates();
+    await client.listPrompts();
+    await client.getPrompt({ name: 'explain_graph', arguments: { graphId: secretGraphId } });
+    await client.complete({
+      ref: { type: 'ref/resource', uri: 'desmos://graphs/{graphId}' },
+      argument: { name: 'graphId', value: secretGraphId },
+    });
+    await client.readResource({ uri: `desmos://graphs/${secretGraphId}` });
+    await client.callTool({ name: 'get_graph', arguments: { graphId: secretGraphId } });
+    await client.callTool({
+      name: 'apply_operations',
+      arguments: {
+        graphId: secretGraphId,
+        expectedRevision: 2,
+        operations: [
+          { op: 'upsert_expression', expression: { id: 'e1', type: 'expression', latex: secretLatex } },
+        ],
+      },
+    });
+
+    assert.deepStrictEqual(
+      activities.filter((a) => a.method === 'tools/call'),
+      [
+        { method: 'tools/call', tool: 'get_graph' },
+        { method: 'tools/call', tool: 'apply_operations' },
+      ],
+    );
+    for (const expected of [
+      'tools/list',
+      'resources/list',
+      'resources/templates/list',
+      'prompts/list',
+      'prompts/get',
+      'completion/complete',
+      'resources/read',
+    ]) {
+      assert.ok(
+        activities.some((a) => a.method === expected && !('tool' in a)),
+        `expected activity for ${expected}`,
+      );
+    }
+    for (const activity of activities) {
+      assert.deepStrictEqual(
+        Object.keys(activity).sort(),
+        activity.method === 'tools/call' ? ['method', 'tool'] : ['method'],
+      );
+    }
+    const serialized = JSON.stringify(activities);
+    for (const secret of [
+      secretGraphId,
+      secretToken,
+      secretCookie,
+      secretUrlParam,
+      secretLatex,
+      'Private Title',
+    ]) {
+      assert.ok(!serialized.includes(secret), `activity leaked ${secret}`);
+    }
+  });
+
+  it('maps untrusted methods and tool names to unknown and ignores forged headers and non-requests', async () => {
+    const activities: McpActivity[] = [];
+    const dispatch = makeScopedDispatch(new Map(), new Set<ToolScope>(['graphs:read']), []);
+    const server = await startLoopback((req, res) =>
+      handleMcp(req, res, dispatch, new AbortController().signal, undefined, (activity) => {
+        activities.push(activity);
+      }),
+    );
+    cleanups.push(() => server.close());
+
+    const postJson = (body: string, extraHeaders?: Record<string, string>) =>
+      sendHttp(server.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          ...extraHeaders,
+        },
+        body,
+      });
+
+    const cases: Array<{ body: string; expected?: McpActivity; headers?: Record<string, string> }> = [
+      { body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }), expected: { method: 'ping' } },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/cancelled',
+          params: { requestId: 1 },
+        }),
+        expected: { method: 'notifications/cancelled' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/progress',
+          params: { progressToken: 'tok-secret', progress: 1 },
+        }),
+        expected: { method: 'notifications/progress' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'custom/https://evil.test/session/secret-graph-id',
+          params: { name: 'list_graphs' },
+        }),
+        expected: { method: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'TOOLS/CALL',
+          params: { name: 'list_graphs' },
+        }),
+        expected: { method: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call ',
+          params: { name: 'list_graphs' },
+        }),
+        expected: { method: 'unknown' },
+      },
+      {
+        body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: '__proto__' }),
+        expected: { method: 'unknown' },
+      },
+      {
+        body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'constructor' }),
+        expected: { method: 'unknown' },
+      },
+      {
+        body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'toString' }),
+        expected: { method: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: { name: 'evil-tool-secret-graph-id', arguments: { token: 'sk-secret' } },
+        }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tools/call',
+          params: { name: 'LIST_GRAPHS' },
+        }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: { name: ' list_graphs' },
+        }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: { name: '__proto__' },
+        }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'tools/call',
+          params: { name: 'constructor' },
+        }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 13,
+          method: 'tools/call',
+          params: { name: 'toString' },
+        }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({ jsonrpc: '2.0', id: 14, method: 'tools/call' }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({ jsonrpc: '2.0', id: 15, method: 'tools/call', params: [] }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({ jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 42 } }),
+        expected: { method: 'tools/call', tool: 'unknown' },
+      },
+      {
+        body: JSON.stringify({ jsonrpc: '2.0', id: 17, method: 'tools/list' }),
+        headers: { 'mcp-method': 'tools/call', 'mcp-name': 'delete_graph' },
+        expected: { method: 'tools/list' },
+      },
+      // Non-requests and JSON-RPC responses/batches must not emit activity.
+      {
+        body: '{"jsonrpc":"2.0","id":18,"__proto__":{"method":"tools/call","params":{"name":"get_graph"}}}',
+      },
+      { body: 'null' },
+      { body: '123' },
+      { body: '"ping"' },
+      { body: '[]' },
+      { body: '{}' },
+      { body: JSON.stringify({ method: 'tools/list' }) },
+      { body: JSON.stringify({ jsonrpc: '2.0', id: 19, method: 123 }) },
+      { body: JSON.stringify({ jsonrpc: '2.0', id: 20, result: {} }) },
+      { body: JSON.stringify({ jsonrpc: '2.0', id: 21, error: { code: -32600, message: 'bad' } }) },
+      { body: JSON.stringify([{ jsonrpc: '2.0', id: 22, method: 'tools/list' }]) },
+    ];
+
+    for (const item of cases) {
+      await postJson(item.body, item.headers);
+    }
+
+    assert.deepStrictEqual(
+      activities,
+      cases.flatMap((item) => (item.expected ? [item.expected] : [])),
+    );
+    const serialized = JSON.stringify(activities);
+    for (const secret of ['secret-graph-id', 'evil.test', 'sk-secret', 'tok-secret', 'delete_graph']) {
+      assert.ok(!serialized.includes(secret), `activity leaked ${secret}`);
+    }
+  });
+
+  it('does not emit activity on denied, malformed, oversized, or aborted requests', async () => {
+    const activities: McpActivity[] = [];
+    const dispatch = makeScopedDispatch(
+      new Map([['g-1', { title: 'One', revision: 0 }]]),
+      new Set<ToolScope>(['graphs:read']),
+      [],
+    );
+    const metadata = 'https://example.test/.well-known/oauth-protected-resource/mcp';
+    const server = await startLoopback((req, res) => {
+      const controller = new AbortController();
+      if (req.url === '/pre-aborted') {
+        controller.abort();
+      }
+      return handleMcp(
+        req,
+        res,
+        dispatch,
+        controller.signal,
+        { scopes: ['graphs:read'], metadata },
+        (activity) => {
+          activities.push(activity);
+        },
+      );
+    });
+    cleanups.push(() => server.close());
+
+    const denied = await sendHttp(server.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'delete_graph',
+          arguments: { graphId: 'g-1', expectedRevision: 0, confirm: true },
+        },
+      }),
+    });
+    assert.equal(denied.status, 403);
+    assert.match(denied.headers['www-authenticate'] ?? '', /insufficient_scope/);
+    assert.match(denied.headers['www-authenticate'] ?? '', /graphs:delete/);
+    assert.deepStrictEqual(activities, []);
+
+    assert.equal((await sendHttp(server.url, { method: 'GET' })).status, 405);
+    assert.equal(
+      (
+        await sendHttp(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain', accept: 'application/json, text/event-stream' },
+          body: '{}',
+        })
+      ).status,
+      415,
+    );
+    assert.equal(
+      (
+        await sendHttp(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: '{bad',
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await sendHttp(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: '',
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await sendHttp(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: Buffer.from([0xff, 0xfe]),
+        })
+      ).status,
+      400,
+    );
+    assert.match(
+      await sendRawHttp(
+        server.port,
+        `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${MAX_REQUEST_BYTES + 1}\r\nConnection: close\r\n\r\n`,
+      ),
+      /^HTTP\/1\.1 413 /,
+    );
+    assert.equal(
+      (
+        await sendHttp(new URL(`http://127.0.0.1:${server.port}/pre-aborted`), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+        })
+      ).status,
+      503,
+    );
+    assert.deepStrictEqual(activities, []);
+
+    const allowed = await sendHttp(server.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'get_graph', arguments: { graphId: 'g-1' } },
+      }),
+    });
+    assert.equal(allowed.status, 200);
+    assert.deepStrictEqual(activities, [{ method: 'tools/call', tool: 'get_graph' }]);
   });
 });
